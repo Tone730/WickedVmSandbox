@@ -16,6 +16,7 @@
   "cape_timeout_s": 30,
   "cape_verify_tls": true,
   "notify_webhook_url": null,
+  "vt_api_key": null,
   "stale_vm_days": 14,
   "base_images": {
     "ubuntu": { "base_vm": "UbuntuBase", "base_snapshot": "clean" },

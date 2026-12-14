@@ -31,6 +31,7 @@ import notify
 import report_html
 import report_summary
 import triage
+import vt_lookup
 
 ROOT = Path(__file__).resolve().parent
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -137,6 +138,10 @@ class LabConfig:
     cape_timeout_s: int = cape_client.DEFAULT_TIMEOUT_S
     cape_verify_tls: bool = True
     notify_webhook_url: str | None = None
+    # Optional VirusTotal API key (free tier works) for `triage --vt-lookup`.
+    # Only ever used to send a file's SHA-256 to VT's public API -- never the
+    # file itself. Entirely optional; everything else works with this unset.
+    vt_api_key: str | None = None
     # P6 performance gates: seconds allowed per benchmarked operation before
     # `lab.py benchmark` flags a regression. None/absent keys are not checked.
     perf_budgets: dict = None  # type: ignore[assignment]
@@ -1350,6 +1355,7 @@ def cmd_menu() -> int:
             ("dashboard", "Render a browser-viewable HTML status dashboard", []),
             ("audit", "Show recent audit-log entries", []),
             ("doctor", "Check VBoxManage and basic setup", []),
+            ("setup", "Guided first-run setup (config.json, optional VirusTotal key)", []),
             ("list", "List this lab's VMs", []),
         ]),
         ("VM lifecycle", [
@@ -1483,18 +1489,24 @@ def cmd_base_images(config: LabConfig) -> int:
     return 0
 
 
-def cmd_triage(file_path: Path, yara_rules: Path | None) -> int:
+def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None, check_vt: bool) -> int:
     try:
         result = triage.triage_file(file_path, yara_rules)
         digest = evidence.sha256_file(file_path)
     except (triage.TriageError, FileNotFoundError) as exc:
         raise LabError(str(exc)) from exc
     result["sha256"] = digest
+    if check_vt:
+        if not config.vt_api_key:
+            print("NOTE: --vt-lookup given but vt_api_key is not set in config.json "
+                  "(run `lab.py setup` to add one); skipping.", file=sys.stderr)
+        result["virustotal"] = vt_lookup.lookup_hash(digest, config.vt_api_key)
     target = ROOT / "reports" / f"triage-{digest[:12]}.json"
     target.parent.mkdir(exist_ok=True)
     target.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     audit_log().log("triage", sha256=digest, sniffed_type=result["sniffed_type"],
-                     high_entropy=result["high_entropy"])
+                     high_entropy=result["high_entropy"],
+                     vt_malicious=result.get("virustotal", {}).get("malicious"))
     print(json.dumps(result, indent=2))
     print(f"Saved: {target}")
     return 0
@@ -1568,25 +1580,92 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
         print(f"Isolation posture: {len(isolation) - len(flagged)}/{len(isolation)} VMs clean "
               f"(run `lab.py verify-isolation` for detail)" if flagged else
               f"Isolation posture: all {len(isolation)} VM(s) clean")
+    print(f"VirusTotal lookups: {'configured' if config.vt_api_key else 'not configured (optional -- `lab.py setup` or see docs/QUICKSTART.md)'}")
     if os.name == "nt":
         print("WARNING: use this Windows controller only for ordinary app testing;")
         print("known/high-risk malware belongs on a separate physical CAPEv2 + KVM host.")
     return 0 if config.base_vm in names else 2
 
 
+def cmd_setup(vt_key: str | None, skip_prompt: bool) -> int:
+    """Guided, idempotent first-run setup. Safe to re-run any time: it never
+    overwrites an existing config.json, only ever fills in what's missing."""
+    print(c_bold("sandbox-lab setup"))
+    print()
+
+    vbox_path = shutil.which("VBoxManage") or shutil.which("vboxmanage")
+    if vbox_path:
+        print(c_ok(f"[ok] VBoxManage found: {vbox_path}"))
+    else:
+        print(c_warn("[!] VBoxManage not found on PATH."))
+        print("    Install VirtualBox: https://www.virtualbox.org/wiki/Downloads")
+        print('    If it\'s installed somewhere not on PATH, set "vboxmanage": "<full path>" in config.json.')
+
+    config_path = ROOT / "config.json"
+    example_path = ROOT / "config.example.json"
+    if config_path.exists():
+        print(c_ok("[ok] config.json already exists -- leaving it as-is."))
+    elif example_path.exists():
+        shutil.copyfile(example_path, config_path)
+        print(c_ok("[ok] Created config.json from config.example.json."))
+    else:
+        print(c_warn("[!] config.example.json is missing; nothing to copy. "
+                      "Create config.json yourself -- see README.md for the schema."))
+
+    def _save_vt_key(key: str) -> None:
+        try:
+            current = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        except json.JSONDecodeError as exc:
+            raise LabError(f"config.json is not valid JSON, can't add the VT key: {exc}") from exc
+        current["vt_api_key"] = key
+        config_path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        print(c_ok("[ok] Saved VirusTotal API key to config.json (never logged or printed again)."))
+
+    if vt_key:
+        _save_vt_key(vt_key)
+    elif not skip_prompt:
+        try:
+            answer = input(
+                "\nOptional: paste a VirusTotal API key to enable `triage --vt-lookup`\n"
+                "(free tier: https://www.virustotal.com/gui/join-us -> Account -> API Key)\n"
+                "Leave blank to skip -- you can add one later. > "
+            ).strip()
+        except EOFError:
+            answer = ""
+        if answer:
+            _save_vt_key(answer)
+
+    for name in ("runs", "logs", "evidence", "cape_tasks", "staging", "reports", "captures", "quarantine"):
+        (ROOT / name).mkdir(exist_ok=True)
+    print(c_ok("[ok] Runtime directories present."))
+
+    print()
+    print(c_bold("Next steps:"))
+    print("  1. In VirtualBox, create a base VM (Windows 10/11 or Ubuntu), install it fully,")
+    print("     then take a snapshot named 'clean'.")
+    print("  2. Point config.json's base_vm/base_snapshot at it (or add it under base_images --")
+    print("     see `lab.py base-images`).")
+    print("  3. Run `lab.py doctor` to confirm VirtualBox and your base VM are detected.")
+    print("  4. Run `lab.py menu` for a guided, categorized walkthrough of every command.")
+    print()
+    print("See docs/QUICKSTART.md for the condensed version of this, and README.md for everything else.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "New here, or forget a flag? Run `lab.py menu` for an interactive, "
-            "categorized walkthrough of every command, or `lab.py status` for a "
-            "one-screen view of what's configured right now. Commands group "
+            "First time here? Run `lab.py setup` once, then `lab.py menu` for an "
+            "interactive, categorized walkthrough of every command, or `lab.py status` "
+            "for a one-screen view of what's configured right now. Commands group "
             "roughly as: VM lifecycle (create/start/stop/snapshot/restore/destroy/gc/panic), "
             "network & capture (network-profiles/capture-start/capture-stop/harden/vrde/memdump/inetsim/benchmark), "
             "evidence intake (hash/quarantine/triage/stage-iso/attach-iso/canary), "
             "CAPEv2 (cape-submit/cape-submit-url/cape-status/cape-report/cape-summary), "
-            "and review (status/dashboard/audit). Pass --no-color (or set NO_COLOR=1) "
-            "to disable ANSI colors in status/menu output."
+            "review (status/dashboard/audit/setup), and automation (mcp-server, for driving "
+            "this lab from Claude Desktop/Code or another MCP client -- see docs/MCP.md). "
+            "Pass --no-color (or set NO_COLOR=1) to disable ANSI colors in status/menu output."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1786,9 +1865,28 @@ def build_parser() -> argparse.ArgumentParser:
     triage_cmd.add_argument("file_path", type=Path)
     triage_cmd.add_argument("--yara-rules", type=Path, default=None,
                              help="directory of YARA rules; scanned with the `yara` CLI if installed")
+    triage_cmd.add_argument("--vt-lookup", action="store_true",
+                             help="also check the file's SHA-256 against VirusTotal "
+                                  "(sends only the hash, never the file; needs vt_api_key in config.json)")
 
     audit_cmd = sub.add_parser("audit", help="show recent audit-log entries")
     audit_cmd.add_argument("--limit", type=int, default=20)
+
+    setup_cmd = sub.add_parser(
+        "setup", help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
+    setup_cmd.add_argument("--vt-key", default=None,
+                            help="VirusTotal API key to store non-interactively (skips the prompt)")
+    setup_cmd.add_argument("--yes", action="store_true",
+                            help="skip the interactive VT-key prompt (for non-interactive/CI use)")
+
+    mcp_cmd = sub.add_parser(
+        "mcp-server",
+        help="run this lab as an MCP (Model Context Protocol) stdio server, for Claude Desktop/Code "
+             "or another MCP client -- see docs/MCP.md")
+    mcp_cmd.add_argument(
+        "--allow-actions", action="store_true",
+        help="also expose lab_panic (stop everything) and lab_quarantine_file as tools; "
+             "create/start/destroy/transfer-in/cape-submit are never exposed, with or without this flag")
 
     sub.add_parser("status", help="one-screen dashboard of this lab's current state")
     sub.add_parser("menu", help="interactive categorized menu -- browse commands instead of memorizing them")
@@ -1834,7 +1932,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "cape-summary":
             return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs, args.notify)
         if args.command == "triage":
-            return cmd_triage(args.file_path, args.yara_rules)
+            return cmd_triage(config, args.file_path, args.yara_rules, args.vt_lookup)
+        if args.command == "setup":
+            return cmd_setup(args.vt_key, args.yes)
+        if args.command == "mcp-server":
+            import mcp_server  # local import: avoids a lab.py <-> mcp_server.py import cycle
+            return mcp_server.run_server(config, args.allow_actions)
         if args.command == "network-profiles":
             return cmd_network_profiles()
         if args.command == "base-images":

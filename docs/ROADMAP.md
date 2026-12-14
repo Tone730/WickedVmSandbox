@@ -633,6 +633,61 @@ returns an empty report cleanly).
 
 Running total: **200 unit tests passing** across the project.
 
+## P17 — guided setup, optional VirusTotal lookup, MCP server
+
+Three usability/integration additions, all opt-in and none changing default
+behavior:
+
+- **`lab.py setup`** — a guided, idempotent first-run wizard: checks for
+  VBoxManage on PATH, creates `config.json` from `config.example.json` only
+  if one doesn't already exist (never overwrites), optionally stores a
+  VirusTotal API key (interactively or via `--vt-key`), and creates every
+  runtime directory this project writes into. Addresses the plain fact that
+  a brand-new clone of this repo needs several things true before any other
+  command works, and nothing previously told you that in one place.
+- **`triage --vt-lookup`** (`vt_lookup.py`) — optionally checks a triaged
+  file's SHA-256 against VirusTotal's public v3 API, surfacing third-party
+  detection counts as extra context against false positives/negatives.
+  Sends only the hash, confirmed against VT's own published API docs
+  (`GET /api/files/{sha256}`, header `x-apikey`); there is no code path in
+  this module that reads or transmits file bytes. Every failure mode (no
+  key, 404 "not found", 401 bad key, 429 rate-limited, network error,
+  malformed response) is caught and returned as a field rather than raised,
+  so a flaky network connection or an unconfigured key never breaks
+  `triage` itself — it just omits that one extra signal.
+- **`mcp-server`** (`mcp_server.py`) — a dependency-free Model Context
+  Protocol stdio server exposing a deliberately narrow, mostly read-only
+  tool set (`lab_status`, `lab_list_vms`, `lab_verify_isolation`,
+  `lab_doctor`, `lab_network_profiles`, `lab_audit_tail`,
+  `lab_triage_file`) so an MCP client such as Claude Desktop or Claude Code
+  can inspect this lab directly. Applies the same caution this whole
+  project applies to malware samples to the MCP client itself: it is
+  treated as an untrusted caller, so `create`/`start`/`stop`/`restore`/
+  `snapshot`/`destroy`/`transfer-in`/`cape-submit` are never exposed as
+  tools, with or without the opt-in `--allow-actions` flag (which adds
+  only `lab_panic`, which can exclusively *stop* VMs, and
+  `lab_quarantine_file`, which can exclusively move a file *away* from
+  circulation). Every `tools/call` runs with stdout redirected into a
+  buffer as a protocol-safety net, since the stdio transport reserves
+  stdout entirely for JSON-RPC responses and a stray `print()` from a
+  reused CLI function would otherwise corrupt the stream for every message
+  after it. See `docs/MCP.md` for setup and the full tool table.
+
+Test coverage: 8 new in `test_vt_lookup.py` (no-key short-circuit, found/
+malicious hits, 404/401/429 handling, network errors, malformed responses —
+none of which raise), 22 new in `test_mcp_server.py` (the security-boundary
+tests are the ones that matter most: read-only mode exposes zero action
+tools, `--allow-actions` adds *exactly* `lab_panic` and
+`lab_quarantine_file` and nothing else, no mode ever exposes a destructive
+tool; plus JSON-RPC dispatch correctness, notification handling, a stray
+`print()` getting captured instead of corrupting the stream, and a full
+stdin-to-stdout loop test), and 9 new in `test_lab.py` for `cmd_setup`
+(idempotency, never overwriting an existing config, non-interactive
+`--vt-key`) and `cmd_triage`'s VT wiring (flag off by default, missing-key
+warning, key-configured calls the lookup).
+
+Running total: **239 unit tests passing** across the project.
+
 ## P6 — performance gates (see P8 above for what's now implemented)
 
 Benchmark and publish: linked-clone creation time, boot time, restore time, report time, peak host RAM, sensor CPU usage, disk growth, and events dropped. Reject changes that exceed agreed budgets without an explicit high-fidelity profile.

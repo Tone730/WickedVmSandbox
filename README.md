@@ -4,6 +4,8 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
 
 > **Read [SECURITY.md](SECURITY.md) before running a sample.** The local controller is for ordinary application testing, not a guarantee that hostile software cannot escape. Known/high-risk malware belongs on separate physical analysis hardware.
 
+**New here?** Run `python3 lab.py setup`, then see [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized tour of every command. Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md).
+
 ## What works now
 
 - Fast linked clones from a clean base-VM snapshot.
@@ -42,6 +44,20 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   risk, flagging anything that isn't locked down by default. Reads only
   the manifest `create()` already writes, nothing re-queried from
   VBoxManage. `doctor` now shows a one-line summary of this too.
+- **(new)** `setup` — guided, idempotent first-run wizard: checks for
+  VBoxManage, creates `config.json` from the example if missing, optionally
+  stores a VirusTotal API key, and creates every runtime directory this
+  project uses. Safe to re-run any time; never overwrites an existing config.
+- **(new)** `triage --vt-lookup` — optionally checks a triaged file's
+  SHA-256 against VirusTotal's public API as extra context against false
+  positives/negatives. Sends only the hash, never the file; entirely
+  opt-in and only active once `vt_api_key` is set (see SECURITY.md).
+- **(new)** `mcp-server` — runs this lab as a Model Context Protocol stdio
+  server so Claude Desktop, Claude Code, or another MCP client can read
+  status, list VMs, check isolation posture, and run static triage
+  directly. Deliberately exposes no tool that can create, destroy, start
+  a VM, or move a file into one, with or without `--allow-actions` — see
+  [docs/MCP.md](docs/MCP.md) for the full tool list and the reasoning.
 - **(P1)** A harmless canary (`canary`) that proves the hashing/evidence
   pipeline works end to end without ever downloading or running anything
   resembling real malware to "test" it.

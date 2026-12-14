@@ -2,6 +2,7 @@ import argparse
 import json
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -887,6 +888,119 @@ class CmdDashboardTests(unittest.TestCase):
                 with redirect_stdout(buf):
                     lab_module.cmd_dashboard(LabConfig(), out_path, open_browser=True)
                 mock_open.assert_called_once()
+
+
+class CmdTriageVtWiringTests(unittest.TestCase):
+    """cmd_triage itself (file-type sniffing, entropy, etc.) is covered by
+    test_triage.py against triage.triage_file directly; these cover just the
+    lab.py-level wiring: config plumbing, the --vt-lookup opt-in, and that a
+    missing key warns instead of silently doing nothing or crashing."""
+
+    def _run(self, tmp, config, check_vt):
+        import io
+        from contextlib import redirect_stdout
+        sample = Path(tmp) / "sample.txt"
+        sample.write_bytes(b"hello world")
+        old_root = lab_module.ROOT
+        lab_module.ROOT = Path(tmp)
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), unittest.mock.patch("sys.stderr", err):
+                result = lab_module.cmd_triage(config, sample, None, check_vt)
+            return result, out.getvalue(), err.getvalue()
+        finally:
+            lab_module.ROOT = old_root
+
+    def test_without_vt_lookup_flag_no_virustotal_key_in_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out, err = self._run(tmp, LabConfig(), check_vt=False)
+            self.assertEqual(result, 0)
+            self.assertNotIn("virustotal", out)
+            self.assertEqual(err, "")
+
+    def test_vt_lookup_without_key_configured_warns_and_still_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out, err = self._run(tmp, LabConfig(), check_vt=True)
+            self.assertEqual(result, 0)
+            self.assertIn("vt_api_key is not set", err)
+            self.assertIn("virustotal", out)  # field is present, just reports configured=false
+
+    def test_vt_lookup_with_key_configured_calls_vt_lookup_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_result = {"configured": True, "found": True, "malicious": 5, "error": None}
+            with unittest.mock.patch("lab.vt_lookup.lookup_hash", return_value=fake_result) as mock_lookup:
+                result, out, err = self._run(tmp, LabConfig(vt_api_key="fake-key"), check_vt=True)
+            self.assertEqual(result, 0)
+            mock_lookup.assert_called_once()
+            self.assertEqual(err, "")
+            self.assertIn('"malicious": 5', out)
+
+
+class CmdSetupTests(unittest.TestCase):
+    def _run(self, tmp, vt_key=None, skip_prompt=True, monkeypatch_input=None):
+        import io
+        from contextlib import redirect_stdout
+        old_root = lab_module.ROOT
+        lab_module.ROOT = Path(tmp)
+        try:
+            buf = io.StringIO()
+            input_patch = unittest.mock.patch("builtins.input", return_value=monkeypatch_input or "")
+            with input_patch, redirect_stdout(buf):
+                result = lab_module.cmd_setup(vt_key, skip_prompt)
+            return result, buf.getvalue()
+        finally:
+            lab_module.ROOT = old_root
+
+    def test_creates_config_json_from_example_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.example.json").write_text(
+                json.dumps({"vm_prefix": "SL-"}), encoding="utf-8")
+            result, out = self._run(tmp)
+            self.assertEqual(result, 0)
+            self.assertTrue((Path(tmp) / "config.json").exists())
+            self.assertIn("Created config.json", out)
+
+    def test_never_overwrites_an_existing_config_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config_path.write_text(json.dumps({"vm_prefix": "CUSTOM-"}), encoding="utf-8")
+            (Path(tmp) / "config.example.json").write_text(
+                json.dumps({"vm_prefix": "SL-"}), encoding="utf-8")
+            result, out = self._run(tmp)
+            self.assertEqual(result, 0)
+            self.assertEqual(json.loads(config_path.read_text())["vm_prefix"], "CUSTOM-")
+            self.assertIn("already exists", out)
+
+    def test_vt_key_flag_saves_key_non_interactively(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.example.json").write_text(json.dumps({}), encoding="utf-8")
+            result, out = self._run(tmp, vt_key="my-secret-key")
+            self.assertEqual(result, 0)
+            saved = json.loads((Path(tmp) / "config.json").read_text())
+            self.assertEqual(saved["vt_api_key"], "my-secret-key")
+            self.assertIn("Saved VirusTotal API key", out)
+            self.assertNotIn("my-secret-key", out)  # never echoed back
+
+    def test_skip_prompt_true_never_calls_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.example.json").write_text(json.dumps({}), encoding="utf-8")
+            with unittest.mock.patch("builtins.input") as mock_input:
+                lab_module.cmd_setup(None, skip_prompt=True)
+            mock_input.assert_not_called()
+
+    def test_creates_runtime_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run(tmp)
+            for name in ("runs", "logs", "evidence", "cape_tasks", "staging", "reports", "captures", "quarantine"):
+                self.assertTrue((Path(tmp) / name).is_dir(), f"{name} was not created")
+
+    def test_is_idempotent_safe_to_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.example.json").write_text(json.dumps({}), encoding="utf-8")
+            result1, _ = self._run(tmp)
+            result2, out2 = self._run(tmp)
+            self.assertEqual((result1, result2), (0, 0))
+            self.assertIn("already exists", out2)
 
 
 if __name__ == "__main__":

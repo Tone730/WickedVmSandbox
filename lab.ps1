@@ -99,6 +99,8 @@ switch ($Command) {
     "panic"           { Invoke-Lab @("panic") }
     "watch"           { Invoke-Lab (@("watch") + $Rest) }
     "verify-isolation" { Invoke-Lab @("verify-isolation") }
+    "setup"           { Invoke-Lab (@("setup") + $Rest) }
+    "mcp-server"      { Invoke-Lab (@("mcp-server") + $Rest) }
     "status"          { Invoke-Lab @("status") }
     "dashboard"       { Invoke-Lab (@("dashboard") + $Rest) }
     "menu"            { Invoke-Lab @("menu") }
@@ -106,7 +108,7 @@ switch ($Command) {
     "raw"             { Invoke-Lab $Rest }
     default {
         Write-Host "Unknown command: $Command"
-        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, status, dashboard, menu, audit, raw"
+        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, setup, mcp-server, status, dashboard, menu, audit, raw"
         exit 1
     }
 }
