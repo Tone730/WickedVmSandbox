@@ -688,6 +688,87 @@ warning, key-configured calls the lookup).
 
 Running total: **239 unit tests passing** across the project.
 
+## P18 — visual polish, two more open-source scanners, banner
+
+Three threads: a UX/visual overhaul of the HTML dashboard, two more opt-in
+scanners layered onto `triage` so a human has more than one opinion to
+weigh, and a small terminal banner for `status`/`menu` so the first screen
+looks like a tool rather than a shell prompt.
+
+**Dashboard rewrite (`dashboard_html.py`)**. Same single-file, zero-network
+page as before (no CDNs, no external fonts, works offline from a double-
+clicked file), but with a proper design system:
+- Dark/light theme via CSS custom properties, following
+  `prefers-color-scheme` by default, with a manual toggle stored in
+  localStorage so a user's preference sticks per browser. The theme
+  script runs inline before paint, so a user who picked light last visit
+  doesn't flash dark for a frame.
+- Four KPI tiles at the top (VMs / running / isolation flags / evidence
+  used %) with colored accent bars that go green/warn/bad based on the
+  underlying state — so a page open in another tab is readable at a
+  glance without zooming in to read numbers.
+- Per-VM cards now surface the isolation report inline: any concerns the
+  manifest's data-channel/network posture generated appear as amber
+  bullet lines directly on the card. Running VMs get a subtle live-dot
+  pulse (motion only where it maps to real state, suppressed under
+  `prefers-reduced-motion`).
+- Inline SVG icons for section headers (overview, server, network,
+  activity) — a tiny hand-picked set, all currentColor so they pick up
+  the surrounding theme automatically. No icon library.
+- Keyboard shortcuts: `r` reloads, `t` toggles the theme. Both discoverable
+  from a one-line hint in the header.
+- Subtle gradients and a soft background wash for depth; shadows and
+  hover lifts on cards so interactive elements feel interactive.
+- All existing dashboard tests still pass unchanged (the frontmatter
+  and public API of `render_dashboard` didn't move; only the internals
+  and styling did).
+
+**Two new opt-in triage scanners.**
+- `triage --mb-lookup` (`malware_bazaar.py`) — abuse.ch MalwareBazaar
+  hash lookup. Open, community-run; **no API key required** (an optional
+  `mb_auth_key` raises the rate limit but isn't needed to use it).
+  Complements VirusTotal: different coverage, different submitter base,
+  cheap to run both. Same security model as `vt_lookup.py`: sends only
+  the SHA-256 hash (never the file), confirmed against abuse.ch's
+  published API spec (POST to `mb-api.abuse.ch/api/v1/`, form-encoded
+  `query=get_info` + `hash=<sha256>`, response JSON with `query_status`
+  that distinguishes `ok`/`hash_not_found`/`illegal_hash`). Every
+  failure mode degrades to a structured dict rather than raising.
+- `triage --clamav` (`clamav_scan.py`) — opt-in wrapper around the
+  `clamscan` CLI (the open-source AV standard). Entirely local — nothing
+  leaves the machine. Same `shutil.which(...)` + subprocess pattern as
+  the existing YARA integration, with a 60-second wall-clock cap so a
+  hung scan can't block the command, and the subprocess parser is
+  careful to split from the right so a colon in a Windows-style file
+  path doesn't get mistaken for the signature separator.
+
+**Terminal banner (`print_banner`)**. A small boxed banner using Unicode
+box-drawing characters, shown atop `status` and the first draw of `menu`.
+Falls back to pure ASCII `+/-/|` on terminals that can't encode the
+Unicode (very old Windows cp437 consoles), and silently skips if even
+that fails — a banner is decoration and must never fail a command.
+
+**Dashboard data pipeline (`gather_dashboard_data`)**. Now reuses
+`Lab.isolation_report()` directly to attach each VM's concerns to its
+card data, rather than reimplementing the rules — one source of truth
+between `verify-isolation` and the dashboard. Also now reports ClamAV
+presence and VirusTotal configuration so the dashboard's "Scanners" row
+shows the full picture.
+
+Test coverage: 9 new in `test_malware_bazaar.py` (hash found with
+metadata, `hash_not_found` is not an error, `illegal_hash` surfaces as
+an error, 429 with the mb_auth_key hint, network error / non-JSON
+response both degrade cleanly, Auth-Key header only sent when supplied,
+`ok` with empty data returns a structured error). 9 new in
+`test_clamav_scan.py` (resolve on/off, missing-file guard, clean/
+infected parsing, path-with-colon parses correctly, timeout + OSError
+both caught, exit-code-2 scanner error stays an error not an infection).
+4 new / updated in `test_lab.py` for the extended `cmd_triage`
+signature (no-lookup default, MB no-key notes shared rate limit, MB
+with Auth-Key passes it through, ClamAV wiring calls scan_file).
+
+Running total: **261 unit tests passing** across the project.
+
 ## P6 — performance gates (see P8 above for what's now implemented)
 
 Benchmark and publish: linked-clone creation time, boot time, restore time, report time, peak host RAM, sensor CPU usage, disk growth, and events dropped. Reject changes that exceed agreed budgets without an explicit high-fidelity profile.

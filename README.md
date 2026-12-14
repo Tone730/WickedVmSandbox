@@ -48,10 +48,15 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   VBoxManage, creates `config.json` from the example if missing, optionally
   stores a VirusTotal API key, and creates every runtime directory this
   project uses. Safe to re-run any time; never overwrites an existing config.
-- **(new)** `triage --vt-lookup` — optionally checks a triaged file's
-  SHA-256 against VirusTotal's public API as extra context against false
-  positives/negatives. Sends only the hash, never the file; entirely
-  opt-in and only active once `vt_api_key` is set (see SECURITY.md).
+- **(new)** `triage --vt-lookup` / `--mb-lookup` / `--clamav` — three
+  opt-in extra scanners / reputation sources layered on top of the
+  existing static triage: VirusTotal (hash lookup, needs `vt_api_key`),
+  abuse.ch MalwareBazaar (hash lookup, free and key-less — optional
+  `mb_auth_key` for higher rate limits), and local ClamAV via the
+  `clamscan` CLI (free, offline). All three send only the file's hash
+  or scan it locally — never upload it. Any combination works together,
+  and each degrades gracefully on failure rather than breaking the whole
+  triage. See SECURITY.md for exactly what leaves the machine and when.
 - **(new)** `mcp-server` — runs this lab as a Model Context Protocol stdio
   server so Claude Desktop, Claude Code, or another MCP client can read
   status, list VMs, check isolation posture, and run static triage
@@ -126,10 +131,14 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   `NO_COLOR` and a `--no-color` flag, degrades to plain text automatically
   when piped or redirected).
 - **(new)** `lab.py dashboard [--out PATH] [--open]` — the same status
-  picture as `status`, rendered as a self-contained, dark-themed HTML
-  page you can open in a browser, screenshot, or send to someone who
-  doesn't have a terminal. No external fonts, scripts, or CDNs — works
-  offline. Degrades gracefully without VirtualBox installed (VM state
+  picture as `status`, rendered as a self-contained HTML page you can
+  open in a browser, screenshot, or send to someone who doesn't have a
+  terminal. Dark/light theme (follows your system preference, with a
+  manual toggle), KPI tiles at the top (VMs / running / isolation
+  flags / evidence used), per-VM cards with isolation concerns inline,
+  a live-dot pulse on running VMs, and keyboard shortcuts (`r` reload,
+  `t` toggle theme). No external fonts, scripts, or CDNs — one HTML
+  file, works offline. Degrades gracefully without VirtualBox (VM state
   just shows "unknown"); the manifest/network/audit data still renders.
 - **(P6, partial)** A `benchmark` command that times snapshot/restore/
   start/stop/report against a real VM and can fail a run against

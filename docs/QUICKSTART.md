@@ -64,8 +64,28 @@ python3 lab.py create test1          # clone a disposable VM
 python3 lab.py start test1 --gui     # boot it with a window
 python3 lab.py triage somefile.exe   # static triage before you even touch the VM
 python3 lab.py transfer-in somefile.exe test1   # consent-gated host -> VM copy
+python3 lab.py dashboard --open      # open the browser dashboard
 python3 lab.py panic                 # kill switch: stop every lab VM, now
 ```
+
+### Extra scanners (all opt-in, all independent)
+
+`triage` already does static analysis (type / entropy / hashes / PE
+overview / optional YARA) with no network and no execution. Three more
+scanners layer on top — any combination works, each degrades gracefully
+if it can't reach anything:
+
+```sh
+python3 lab.py triage somefile.exe --vt-lookup    # VirusTotal hash lookup (needs vt_api_key)
+python3 lab.py triage somefile.exe --mb-lookup    # abuse.ch MalwareBazaar hash lookup (no key needed)
+python3 lab.py triage somefile.exe --clamav       # local ClamAV scan (free, offline)
+python3 lab.py triage somefile.exe --vt-lookup --mb-lookup --clamav   # all three
+```
+
+`--vt-lookup` and `--mb-lookup` send **only** the file's SHA-256 hash —
+never the file itself. `--clamav` runs entirely locally via the `clamscan`
+CLI (install with `apt install clamav` / `brew install clamav`); nothing
+leaves your machine. See SECURITY.md for the full honest picture.
 
 ## Using it from Claude Desktop / Claude Code (optional)
 

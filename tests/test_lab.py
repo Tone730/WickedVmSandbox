@@ -896,7 +896,7 @@ class CmdTriageVtWiringTests(unittest.TestCase):
     lab.py-level wiring: config plumbing, the --vt-lookup opt-in, and that a
     missing key warns instead of silently doing nothing or crashing."""
 
-    def _run(self, tmp, config, check_vt):
+    def _run(self, tmp, config, check_vt=False, check_mb=False, check_clamav=False):
         import io
         from contextlib import redirect_stdout
         sample = Path(tmp) / "sample.txt"
@@ -906,16 +906,18 @@ class CmdTriageVtWiringTests(unittest.TestCase):
         try:
             out, err = io.StringIO(), io.StringIO()
             with redirect_stdout(out), unittest.mock.patch("sys.stderr", err):
-                result = lab_module.cmd_triage(config, sample, None, check_vt)
+                result = lab_module.cmd_triage(config, sample, None, check_vt, check_mb, check_clamav)
             return result, out.getvalue(), err.getvalue()
         finally:
             lab_module.ROOT = old_root
 
-    def test_without_vt_lookup_flag_no_virustotal_key_in_output(self):
+    def test_without_any_lookup_flags_no_lookup_sections_in_output(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result, out, err = self._run(tmp, LabConfig(), check_vt=False)
+            result, out, err = self._run(tmp, LabConfig())
             self.assertEqual(result, 0)
             self.assertNotIn("virustotal", out)
+            self.assertNotIn("malware_bazaar", out)
+            self.assertNotIn("clamav", out)
             self.assertEqual(err, "")
 
     def test_vt_lookup_without_key_configured_warns_and_still_succeeds(self):
@@ -934,6 +936,37 @@ class CmdTriageVtWiringTests(unittest.TestCase):
             mock_lookup.assert_called_once()
             self.assertEqual(err, "")
             self.assertIn('"malicious": 5', out)
+
+    def test_mb_lookup_without_key_notes_shared_rate_limit_but_still_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_result = {"found": False, "error": None, "status": "hash_not_found"}
+            with unittest.mock.patch("lab.malware_bazaar.lookup_hash", return_value=fake_result) as mock_lookup:
+                result, out, err = self._run(tmp, LabConfig(), check_mb=True)
+            self.assertEqual(result, 0)
+            mock_lookup.assert_called_once()
+            # No-key path for MB is normal: warn but still call.
+            self.assertIn("shared rate limit", err)
+            self.assertIn("malware_bazaar", out)
+
+    def test_mb_lookup_with_auth_key_passes_it_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_result = {"found": True, "error": None, "signature": "Trojan.X"}
+            with unittest.mock.patch("lab.malware_bazaar.lookup_hash", return_value=fake_result) as mock_lookup:
+                result, out, err = self._run(tmp, LabConfig(mb_auth_key="secret"), check_mb=True)
+            self.assertEqual(result, 0)
+            # Second positional arg is the auth key.
+            self.assertEqual(mock_lookup.call_args[0][1], "secret")
+            self.assertEqual(err, "")
+
+    def test_clamav_wiring_calls_scan_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_result = {"available": True, "error": None, "infected": False, "signature": None}
+            with unittest.mock.patch("lab.clamav_scan.scan_file", return_value=fake_result) as mock_scan:
+                result, out, err = self._run(tmp, LabConfig(), check_clamav=True)
+            self.assertEqual(result, 0)
+            mock_scan.assert_called_once()
+            self.assertIn("clamav", out)
+            self.assertIn('"infected": false', out)
 
 
 class CmdSetupTests(unittest.TestCase):

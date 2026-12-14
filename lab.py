@@ -22,10 +22,12 @@ from typing import Callable, Iterable
 
 import audit
 import cape_client
+import clamav_scan
 import dashboard_html
 import evidence
 import hardening
 import ioc_export
+import malware_bazaar
 import network_profiles
 import notify
 import report_html
@@ -115,6 +117,43 @@ def c_risk(risk: str) -> str:
     return {"none": c_dim(risk), "low": c_ok(risk), "high": c_bad(risk)}.get(risk, risk)
 
 
+# A tight ASCII banner shown atop `status` and `menu`. Deliberately small
+# -- a few lines, the project name, and a one-line tagline -- so it signals
+# "this is a real tool, not a shell prompt" without stealing a full screen
+# of terminal real estate. The "box-drawing" chars are Unicode BOX
+# DRAWINGS LIGHT series (U+2500..U+2510); every modern Windows Terminal,
+# Windows 10/11 conhost with UTF-8 locale, macOS Terminal, and every Linux
+# terminal emulator renders them. Falls back to ASCII `-/|` on systems
+# where stdout can't encode them (very old Windows cp437 consoles, say),
+# so the banner never corrupts the terminal.
+_BANNER_UNICODE = """\
+╭──────────────────────────────────────────────────────────────╮
+│   S A N D B O X - L A B                                      │
+│   dependency-free VirtualBox controller + malware triage     │
+╰──────────────────────────────────────────────────────────────╯"""
+_BANNER_ASCII = """\
++--------------------------------------------------------------+
+|   S A N D B O X - L A B                                      |
+|   dependency-free VirtualBox controller + malware triage     |
++--------------------------------------------------------------+"""
+
+
+def print_banner() -> None:
+    """Print the sandbox-lab ASCII banner, color-tinted if colors are on
+    and the terminal can render Unicode box-drawing. Never fails: encoding
+    error -> ASCII fallback; anything else -> silent skip, since a banner
+    is decoration and a tool run shouldn't die trying to print one."""
+    try:
+        banner = _BANNER_UNICODE
+        banner.encode(sys.stdout.encoding or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        banner = _BANNER_ASCII
+    try:
+        print(c_label(banner))
+    except (OSError, UnicodeEncodeError):
+        pass
+
+
 class LabError(RuntimeError):
     pass
 
@@ -142,6 +181,11 @@ class LabConfig:
     # Only ever used to send a file's SHA-256 to VT's public API -- never the
     # file itself. Entirely optional; everything else works with this unset.
     vt_api_key: str | None = None
+    # Optional abuse.ch MalwareBazaar Auth-Key for `triage --mb-lookup`.
+    # The MB API works WITHOUT a key at a lower shared rate limit, so this
+    # is for raising that limit only; same as above, the lookup sends only
+    # the file's SHA-256, never bytes.
+    mb_auth_key: str | None = None
     # P6 performance gates: seconds allowed per benchmarked operation before
     # `lab.py benchmark` flags a regression. None/absent keys are not checked.
     perf_budgets: dict = None  # type: ignore[assignment]
@@ -1195,7 +1239,9 @@ def cmd_status(config: LabConfig) -> int:
             vbox_path = candidate
             break
 
-    print(c_label("sandbox-lab") + c_dim(" -- one-screen status"))
+    print_banner()
+    print(c_dim("                                              one-screen status"))
+    print()
     print(c_dim("-" * 46))
     print(_status_row("VBoxManage", c_ok("found at " + vbox_path) if vbox_path
                        else c_bad("NOT FOUND") + c_dim(" -- see `lab.py doctor`")))
@@ -1268,6 +1314,7 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
         default_network, default_network_risk = config.default_network, ""
 
     yara_path = triage.resolve_yara()
+    clamav_path = clamav_scan.resolve_clamscan()
 
     evidence_runs = evidence_mb = 0.0
     evidence_runs_quota, evidence_mb_quota = config.evidence_max_runs, config.evidence_max_total_mb
@@ -1295,13 +1342,28 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
                         continue
             except LabError:
                 pass
+        # The isolation report already knows how to compute concerns from a
+        # manifest -- reuse it so the dashboard and `verify-isolation` stay
+        # in lockstep rather than reinventing the rules on both sides.
+        isolation_lookup: dict[str, list[str]] = {}
+        try:
+            placeholder_vbox = VBox("VBoxManage", dry_run=True)
+            for entry in Lab(config, placeholder_vbox).isolation_report():
+                isolation_lookup[entry["name"]] = entry.get("concerns") or []
+        except LabError:
+            pass
         for path in sorted(runs_dir.glob(f"{config.vm_prefix}*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 continue
             name = data.get("name", path.stem)
-            vms.append({**data, "name": name, "state": live_states.get(name, "unknown")})
+            vms.append({
+                **data,
+                "name": name,
+                "state": live_states.get(name, "unknown"),
+                "isolation_concerns": isolation_lookup.get(name, []),
+            })
 
     return {
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1314,6 +1376,9 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
         "inetsim_host": config.inetsim_host,
         "yara_found": yara_path is not None,
         "yara_path": yara_path,
+        "clamav_found": clamav_path is not None,
+        "clamav_path": clamav_path,
+        "vt_configured": bool(config.vt_api_key),
         "evidence_runs": evidence_runs,
         "evidence_runs_quota": evidence_runs_quota,
         "evidence_mb": evidence_mb,
@@ -1384,7 +1449,7 @@ def cmd_menu() -> int:
         ("Evidence intake (no execution)", [
             ("hash", "Hash a file without executing it", ["file_path"]),
             ("quarantine", "Pull a suspicious file out of circulation (.vir + read-only + zip)", ["file_path"]),
-            ("triage", "Static triage of a file -- type, entropy, URLs/IPs", ["file_path"]),
+            ("triage", "Static triage: type, entropy, URLs/IPs, PE overview, hashes", ["file_path"]),
             ("stage-iso", "Stage a file read-only for attaching to a VM", ["source"]),
             ("attach-iso", "Attach a staged file to a VM's optical drive", ["name", "iso_path"]),
             ("transfer-in", "Consent-gated host->VM transfer: confirm, stage, attach, notify", ["source", "vm_name"]),
@@ -1403,10 +1468,14 @@ def cmd_menu() -> int:
     ]
 
     dry_run_mode = False
+    first_time_through = True
     while True:
         flat: list[str] = []
         mode_label = c_warn("ON (nothing will actually run)") if dry_run_mode else c_ok("OFF (commands run for real)")
-        print(f"\n{c_bold(c_label('sandbox-lab'))}  {c_dim('dry-run:')} {mode_label}")
+        if first_time_through:
+            print_banner()
+            first_time_through = False
+        print(f"\n{c_dim('dry-run:')} {mode_label}")
         for category, items in categories:
             print(f"\n{c_label(category)}")
             for cmd_name, desc, _ in items:
@@ -1489,7 +1558,8 @@ def cmd_base_images(config: LabConfig) -> int:
     return 0
 
 
-def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None, check_vt: bool) -> int:
+def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
+                check_vt: bool, check_mb: bool, check_clamav: bool) -> int:
     try:
         result = triage.triage_file(file_path, yara_rules)
         digest = evidence.sha256_file(file_path)
@@ -1501,12 +1571,24 @@ def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None, chec
             print("NOTE: --vt-lookup given but vt_api_key is not set in config.json "
                   "(run `lab.py setup` to add one); skipping.", file=sys.stderr)
         result["virustotal"] = vt_lookup.lookup_hash(digest, config.vt_api_key)
+    if check_mb:
+        # No-key path is normal here; mb_auth_key is only for a higher rate
+        # limit, not a requirement. Still worth saying when it's absent so
+        # a user stuck at the shared limit knows what they can do.
+        if not config.mb_auth_key:
+            print("NOTE: --mb-lookup running without mb_auth_key; shared rate limit applies. "
+                  "Set mb_auth_key in config.json to raise it.", file=sys.stderr)
+        result["malware_bazaar"] = malware_bazaar.lookup_hash(digest, config.mb_auth_key)
+    if check_clamav:
+        result["clamav"] = clamav_scan.scan_file(file_path)
     target = ROOT / "reports" / f"triage-{digest[:12]}.json"
     target.parent.mkdir(exist_ok=True)
     target.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     audit_log().log("triage", sha256=digest, sniffed_type=result["sniffed_type"],
                      high_entropy=result["high_entropy"],
-                     vt_malicious=result.get("virustotal", {}).get("malicious"))
+                     vt_malicious=result.get("virustotal", {}).get("malicious"),
+                     mb_found=result.get("malware_bazaar", {}).get("found"),
+                     clamav_infected=result.get("clamav", {}).get("infected"))
     print(json.dumps(result, indent=2))
     print(f"Saved: {target}")
     return 0
@@ -1581,6 +1663,9 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
               f"(run `lab.py verify-isolation` for detail)" if flagged else
               f"Isolation posture: all {len(isolation)} VM(s) clean")
     print(f"VirusTotal lookups: {'configured' if config.vt_api_key else 'not configured (optional -- `lab.py setup` or see docs/QUICKSTART.md)'}")
+    print(f"MalwareBazaar lookups: {'auth-key configured' if config.mb_auth_key else 'enabled (no key required; set mb_auth_key for higher rate limits)'}")
+    clamav_path = clamav_scan.resolve_clamscan()
+    print(f"ClamAV: {'installed at ' + clamav_path if clamav_path else 'not installed (optional -- `apt install clamav` / `brew install clamav`)'}")
     if os.name == "nt":
         print("WARNING: use this Windows controller only for ordinary app testing;")
         print("known/high-risk malware belongs on a separate physical CAPEv2 + KVM host.")
@@ -1868,6 +1953,13 @@ def build_parser() -> argparse.ArgumentParser:
     triage_cmd.add_argument("--vt-lookup", action="store_true",
                              help="also check the file's SHA-256 against VirusTotal "
                                   "(sends only the hash, never the file; needs vt_api_key in config.json)")
+    triage_cmd.add_argument("--mb-lookup", action="store_true",
+                             help="also check the file's SHA-256 against abuse.ch MalwareBazaar "
+                                  "(sends only the hash, never the file; no key required, "
+                                  "optional mb_auth_key raises the rate limit)")
+    triage_cmd.add_argument("--clamav", action="store_true",
+                             help="also scan the file locally with clamscan if installed "
+                                  "(free, offline; `apt install clamav` / `brew install clamav`)")
 
     audit_cmd = sub.add_parser("audit", help="show recent audit-log entries")
     audit_cmd.add_argument("--limit", type=int, default=20)
@@ -1932,7 +2024,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "cape-summary":
             return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs, args.notify)
         if args.command == "triage":
-            return cmd_triage(config, args.file_path, args.yara_rules, args.vt_lookup)
+            return cmd_triage(config, args.file_path, args.yara_rules,
+                               args.vt_lookup, args.mb_lookup, args.clamav)
         if args.command == "setup":
             return cmd_setup(args.vt_key, args.yes)
         if args.command == "mcp-server":
