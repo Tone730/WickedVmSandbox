@@ -1,0 +1,29 @@
+{
+  "vboxmanage": null,
+  "vm_prefix": "SL-",
+  "base_vm": "UbuntuBase",
+  "base_snapshot": "clean",
+  "default_network": "isolated",
+  "internal_network": "sandbox-net",
+  "default_cpus": 2,
+  "default_memory_mb": 2048,
+  "max_cpus": 8,
+  "max_memory_mb": 8192,
+  "evidence_max_total_mb": 2048,
+  "evidence_max_runs": 200,
+  "cape_base_url": null,
+  "cape_api_key_env": "SANDBOX_LAB_CAPE_API_KEY",
+  "cape_timeout_s": 30,
+  "cape_verify_tls": true,
+  "notify_webhook_url": null,
+  "stale_vm_days": 14,
+  "base_images": {
+    "ubuntu": { "base_vm": "UbuntuBase", "base_snapshot": "clean" },
+    "win10": { "base_vm": "Win10Base", "base_snapshot": "clean" },
+    "win11": { "base_vm": "Win11Base", "base_snapshot": "clean" }
+  },
+  "inetsim_host": null,
+  "inetsim_ssh_user": "root",
+  "inetsim_ssh_key": null
+}
+

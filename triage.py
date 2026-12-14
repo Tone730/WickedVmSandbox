@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Static pre-detonation triage for sandbox-lab.
+
+Everything here reads a submitted file's bytes to look at them -- it never
+executes, unpacks, decompresses, or otherwise interprets the file as the
+format it claims to be. That's the same safety boundary evidence.py uses
+for hashing: looking at bytes is safe, running code that parses or acts on
+them is not. Think of this as a cheap pre-filter for whether a sample is
+worth the time of spinning up a VM at all -- never as a verdict. A clean
+triage result proves nothing; a suspicious one is just a reason to look
+closer before you burn a detonation.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+
+HASH_READ_CHUNK = 1024 * 1024  # streamed over the whole file, unlike the capped entropy/indicator scan
+
+READ_LIMIT = 4 * 1024 * 1024  # cap how much of a large file we scan for entropy/strings
+HIGH_ENTROPY_THRESHOLD = 7.2  # common rule-of-thumb cutoff for packed/encrypted content
+
+MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
+    (b"MZ", "pe_exe_or_dll"),
+    (b"\x7fELF", "elf"),
+    (b"PK\x03\x04", "zip_or_office_or_jar"),
+    (b"%PDF", "pdf"),
+    (b"\xca\xfe\xba\xbe", "mach_o_fat_or_java_class"),
+    (b"\xfe\xed\xfa\xce", "mach_o_32"),
+    (b"\xfe\xed\xfa\xcf", "mach_o_64"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole_legacy_office"),
+    (b"#!", "script_shebang"),
+    (b"\x1f\x8b", "gzip"),
+    (b"Rar!", "rar"),
+    (b"7z\xbc\xaf\x27\x1c", "7zip"),
+]
+
+URL_RE = re.compile(rb"https?://[\w\-\.:/\?&=%#]{4,200}")
+IPV4_RE = re.compile(rb"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)")
+
+
+class TriageError(RuntimeError):
+    pass
+
+
+def sniff_file_type(data: bytes) -> str:
+    for magic, label in MAGIC_SIGNATURES:
+        if data.startswith(magic):
+            return label
+    return "unknown"
+
+
+def shannon_entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for byte in data:
+        counts[byte] += 1
+    length = len(data)
+    entropy = 0.0
+    for count in counts:
+        if count:
+            p = count / length
+            entropy -= p * math.log2(p)
+    return entropy
+
+
+def extract_indicators(data: bytes, limit: int = 20) -> dict[str, list[str]]:
+    urls = sorted({m.decode("latin1") for m in URL_RE.findall(data)})[:limit]
+    ips = sorted({m.decode("latin1") for m in IPV4_RE.findall(data)})[:limit]
+    return {"urls": urls, "ips": ips}
+
+
+def compute_hashes(file_path: Path) -> dict[str, str]:
+    """MD5+SHA1+SHA256 of the WHOLE file (streamed, not capped like the entropy
+    scan above) -- these are the lookup keys VirusTotal/MalwareBazaar/etc.
+    index by, so a human triaging a hit gets something to search with
+    immediately instead of having to hash the file themselves. MD5/SHA1 are
+    included purely as lookup keys, never for integrity -- evidence.py's
+    sha256_file is still what the chain-of-custody record relies on."""
+    md5, sha1, sha256 = hashlib.md5(), hashlib.sha1(), hashlib.sha256()
+    with file_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(HASH_READ_CHUNK), b""):
+            md5.update(chunk)
+            sha1.update(chunk)
+            sha256.update(chunk)
+    return {"md5": md5.hexdigest(), "sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
+
+
+def _rva_to_offset(rva: int, sections: list[dict]) -> int | None:
+    for section in sections:
+        start = section["virtual_address"]
+        size = max(section["virtual_size"], section["raw_size"])
+        if start <= rva < start + size:
+            return section["pointer_to_raw_data"] + (rva - start)
+    return None
+
+
+def _read_cstring(data: bytes, offset: int, max_len: int = 256) -> str | None:
+    if offset < 0 or offset >= len(data):
+        return None
+    end = data.find(b"\x00", offset, offset + max_len)
+    if end == -1:
+        end = min(offset + max_len, len(data))
+    try:
+        return data[offset:end].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
+def parse_pe_overview(data: bytes) -> dict | None:
+    """Lightweight, dependency-free PE header reader: section table (with
+    per-section entropy -- a single packed section among mostly-normal ones
+    is a much stronger signal than one aggregate entropy number for the
+    whole file) and the imported DLL names. Returns None if this isn't a PE
+    at all; returns what it could parse (with a 'parse_error' note) rather
+    than raising, since a malformed or hand-crafted header is itself a
+    signal worth surfacing, not a reason to lose the rest of the triage.
+
+    Deliberately NOT a full PE parser (no resource/cert/relocation parsing,
+    no imphash) -- this exists to reduce false positives by giving a human
+    more context than a bare entropy score, not to replace a real analysis
+    toolchain."""
+    if not data.startswith(b"MZ") or len(data) < 0x40:
+        return None
+    try:
+        (e_lfanew,) = struct.unpack_from("<I", data, 0x3C)
+        if e_lfanew <= 0 or e_lfanew + 24 > len(data):
+            return None
+        if data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+            return None
+        coff_off = e_lfanew + 4
+        machine, num_sections, _, _, _, opt_hdr_size, _ = struct.unpack_from(
+            "<HHIIIHH", data, coff_off)
+        opt_hdr_off = coff_off + 20
+        is_64bit = False
+        if opt_hdr_size >= 2 and opt_hdr_off + 2 <= len(data):
+            (magic,) = struct.unpack_from("<H", data, opt_hdr_off)
+            is_64bit = magic == 0x20B
+        import_dir_rva = import_dir_size = 0
+        # Data directories start 96 bytes into a PE32 optional header, 112 into PE32+;
+        # directory 1 is the Import Table (RVA, then Size), 8 bytes each.
+        dir_base = opt_hdr_off + (112 if is_64bit else 96)
+        import_dir_off = dir_base + 8  # directory index 1
+        if import_dir_off + 8 <= len(data):
+            import_dir_rva, import_dir_size = struct.unpack_from("<II", data, import_dir_off)
+
+        section_off = opt_hdr_off + opt_hdr_size
+        sections: list[dict] = []
+        for i in range(min(num_sections, 96)):  # sane cap against a corrupt section count
+            base = section_off + i * 40
+            if base + 40 > len(data):
+                break
+            raw = struct.unpack_from("<8sIIIIIIHHI", data, base)
+            name = raw[0].rstrip(b"\x00").decode("latin1", errors="replace")
+            virtual_size, virtual_address, raw_size, ptr_raw = raw[1], raw[2], raw[3], raw[4]
+            section_bytes = data[ptr_raw:ptr_raw + raw_size] if raw_size else b""
+            sections.append({
+                "name": name,
+                "virtual_size": virtual_size,
+                "virtual_address": virtual_address,
+                "raw_size": raw_size,
+                "pointer_to_raw_data": ptr_raw,
+                "entropy": round(shannon_entropy(section_bytes), 3) if section_bytes else 0.0,
+            })
+
+        imported_dlls: list[str] = []
+        parse_error = None
+        if import_dir_rva and import_dir_size:
+            try:
+                offset = _rva_to_offset(import_dir_rva, sections)
+                seen = 0
+                while offset is not None and offset + 20 <= len(data) and seen < 200:
+                    entry = struct.unpack_from("<IIIII", data, offset)
+                    if all(field == 0 for field in entry):
+                        break
+                    name_rva = entry[3]
+                    name_off = _rva_to_offset(name_rva, sections) if name_rva else None
+                    name = _read_cstring(data, name_off) if name_off is not None else None
+                    if name:
+                        imported_dlls.append(name)
+                    offset += 20
+                    seen += 1
+            except struct.error as exc:
+                parse_error = f"import table parse failed: {exc}"
+
+        overview = {
+            "is_64bit": is_64bit,
+            "number_of_sections": len(sections),
+            "sections": sections,
+            "imported_dlls": sorted(set(imported_dlls)),
+        }
+        if parse_error:
+            overview["parse_error"] = parse_error
+        return overview
+    except struct.error as exc:
+        return {"parse_error": f"PE header parse failed: {exc}"}
+
+
+def resolve_yara() -> str | None:
+    return shutil.which("yara")
+
+
+def run_yara(yara_binary: str, rules_dir: Path, file_path: Path, timeout_s: int = 30) -> dict:
+    if not rules_dir.is_dir():
+        return {"available": False, "reason": f"No such rules directory: {rules_dir}"}
+    try:
+        result = subprocess.run(
+            [yara_binary, "-r", str(rules_dir), str(file_path)],
+            capture_output=True, text=True, timeout=timeout_s, shell=False, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"available": True, "error": "yara scan timed out"}
+    except OSError as exc:
+        return {"available": True, "error": str(exc)}
+    matches = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    return {"available": True, "matches": matches, "returncode": result.returncode}
+
+
+def triage_file(file_path: Path, yara_rules_dir: Path | None = None) -> dict:
+    """Read-only static triage. Raises TriageError if the file can't be read."""
+    if not file_path.is_file():
+        raise TriageError(f"No such file: {file_path}")
+    try:
+        with file_path.open("rb") as handle:
+            sample = handle.read(READ_LIMIT)
+    except OSError as exc:
+        raise TriageError(f"Could not read {file_path}: {exc}") from exc
+
+    full_size = file_path.stat().st_size
+    entropy = shannon_entropy(sample)
+    sniffed_type = sniff_file_type(sample)
+    result: dict = {
+        "file_name": file_path.name,
+        "size_bytes": full_size,
+        "bytes_scanned": len(sample),
+        "truncated": full_size > len(sample),
+        "sniffed_type": sniffed_type,
+        "entropy": round(entropy, 3),
+        "high_entropy": entropy > HIGH_ENTROPY_THRESHOLD,
+        "indicators": extract_indicators(sample),
+        "hashes": compute_hashes(file_path),
+        "yara": {"available": False, "reason": "yara not installed or no rules directory given"},
+    }
+
+    # More context than a single entropy number: a packed-but-legitimate
+    # installer and a packed trojan both read as "high entropy" overall, but
+    # their section layout and imports usually look very different. This is
+    # extra signal for a human to weigh, not a verdict by itself.
+    if sniffed_type == "pe_exe_or_dll":
+        pe_overview = parse_pe_overview(sample)
+        if pe_overview is not None:
+            result["pe"] = pe_overview
+
+    yara_binary = resolve_yara()
+    if yara_binary and yara_rules_dir is not None:
+        result["yara"] = run_yara(yara_binary, yara_rules_dir, file_path)
+
+    return result

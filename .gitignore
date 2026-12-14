@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime state — not source. Each is created fresh by the tool itself.
+config.json
+runs/*.json
+runs/memdumps/
+logs/*.jsonl
+evidence/*
+cape_tasks/*
+staging/*
+configs/*
+
+# Keep the directories themselves and example files
+!runs/.gitkeep
+!logs/.gitkeep
+!evidence/.gitkeep
+!cape_tasks/.gitkeep
+!staging/.gitkeep
+!configs/.gitkeep
+!config.example.json

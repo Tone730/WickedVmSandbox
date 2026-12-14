@@ -1,0 +1,893 @@
+import argparse
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import lab as lab_module
+from lab import Lab, LabConfig, LabError, VBox, create_plan, require_safe_name
+
+
+class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.config = LabConfig()
+
+    def test_rejects_non_lab_vm(self):
+        with self.assertRaises(LabError):
+            require_safe_name("ImportantPersonalVM", self.config.vm_prefix)
+
+    def test_rejects_shell_characters(self):
+        with self.assertRaises(LabError):
+            require_safe_name("SL-test;calc", self.config.vm_prefix)
+
+    def test_resource_limit(self):
+        with self.assertRaises(LabError):
+            create_plan(self.config, "SL-test", "UbuntuBase", "clean", 100, 2048, "isolated")
+
+
+class CreatePlanTests(unittest.TestCase):
+    def setUp(self):
+        self.config = LabConfig()
+        self.plan = create_plan(
+            self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "isolated"
+        )
+        self.flat = [item for command in self.plan for item in command]
+
+    def test_uses_linked_clone_of_named_snapshot(self):
+        clone = self.plan[0]
+        self.assertEqual(clone[:2], ["clonevm", "UbuntuBase"])
+        self.assertIn("Link", clone)
+        self.assertIn("clean", clone)
+
+    def test_disables_host_data_channels(self):
+        for option in (
+            "--clipboard-mode", "--clipboard-file-transfers", "--drag-and-drop",
+            "--audio-enabled", "--usb-ohci", "--usb-ehci", "--usb-xhci",
+        ):
+            self.assertIn(option, self.flat)
+        self.assertNotIn("bidirectional", self.flat)
+
+    def test_internal_network_is_default(self):
+        self.assertIn("intnet", self.flat)
+        self.assertIn("sandbox-net", self.flat)
+        self.assertNotIn("nat", self.flat)
+
+    def test_nat_requires_explicit_choice(self):
+        plan = create_plan(self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "nat")
+        self.assertIn("nat", plan[-1])
+        self.assertNotIn("intnet", plan[-1])
+
+    def test_network_none(self):
+        plan = create_plan(self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "none")
+        self.assertEqual(plan[-1][-2:], ["--nic1", "none"])
+
+    def test_default_purpose_is_analysis_locked_down(self):
+        plan = create_plan(self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "isolated")
+        flat = [item for command in plan for item in command]
+        self.assertIn("disabled", flat)
+        self.assertNotIn("bidirectional", flat)
+
+    def test_testing_purpose_enables_bidirectional_channels(self):
+        plan = create_plan(self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "isolated",
+                            purpose="testing")
+        flat = [item for command in plan for item in command]
+        self.assertIn("bidirectional", flat)
+        # Audio/USB stay locked down regardless of purpose -- only
+        # clipboard/drag-and-drop are meant to change.
+        self.assertIn("--audio-enabled", flat)
+        audio_index = flat.index("--audio-enabled")
+        self.assertEqual(flat[audio_index + 1], "off")
+
+    def test_unknown_purpose_rejected(self):
+        with self.assertRaises(LabError):
+            create_plan(self.config, "SL-test", "UbuntuBase", "clean", 2, 2048, "isolated",
+                        purpose="rampage")
+
+
+class ResolveBaseImageTests(unittest.TestCase):
+    def setUp(self):
+        self.vbox = VBox("VBoxManage", dry_run=True)
+
+    def test_no_os_name_returns_none_none(self):
+        lab = Lab(LabConfig(), self.vbox)
+        self.assertEqual(lab.resolve_base_image(None), (None, None))
+
+    def test_known_os_name_resolves(self):
+        config = LabConfig(base_images={"win11": {"base_vm": "Win11Base", "base_snapshot": "clean"}})
+        lab = Lab(config, self.vbox)
+        self.assertEqual(lab.resolve_base_image("win11"), ("Win11Base", "clean"))
+
+    def test_unknown_os_name_raises_with_known_list(self):
+        config = LabConfig(base_images={"win11": {"base_vm": "Win11Base", "base_snapshot": "clean"}})
+        lab = Lab(config, self.vbox)
+        with self.assertRaises(LabError) as ctx:
+            lab.resolve_base_image("macos")
+        self.assertIn("win11", str(ctx.exception))
+
+    def test_unknown_os_name_with_no_images_configured(self):
+        lab = Lab(LabConfig(), self.vbox)
+        with self.assertRaises(LabError):
+            lab.resolve_base_image("anything")
+
+    @staticmethod
+    def _recording_vbox():
+        resolved = {}
+
+        class RecordingVBox(VBox):
+            def run(self, *args):
+                if args and args[0] == "clonevm":
+                    resolved["base_vm"] = args[1]
+                return super().run(*args)
+
+        return RecordingVBox("VBoxManage", dry_run=True), resolved
+
+    def test_create_uses_os_lookup_when_base_vm_omitted(self):
+        # dry_run VBox skips the manifest write entirely (it's gated on
+        # `not self.vbox.dry_run`), so assert via the clonevm command this
+        # produces rather than a written manifest -- nothing touches the
+        # real repo's runs/ dir this way.
+        vbox, resolved = self._recording_vbox()
+        config = LabConfig(base_images={"win11": {"base_vm": "Win11Base", "base_snapshot": "clean"}})
+        lab = Lab(config, vbox)
+        lab.create(_create_args(os="win11"))
+        self.assertEqual(resolved["base_vm"], "Win11Base")
+
+    def test_explicit_base_vm_overrides_os_lookup(self):
+        vbox, resolved = self._recording_vbox()
+        config = LabConfig(base_images={"win11": {"base_vm": "Win11Base", "base_snapshot": "clean"}})
+        lab = Lab(config, vbox)
+        lab.create(_create_args(os="win11", base_vm="SomeOtherBase"))
+        self.assertEqual(resolved["base_vm"], "SomeOtherBase")
+
+
+class VrdeDryRunTests(unittest.TestCase):
+    def setUp(self):
+        self.vbox = VBox("VBoxManage", dry_run=True)
+        self.lab = Lab(LabConfig(), self.vbox)
+
+    def test_enable_defaults_to_localhost(self):
+        result = self.lab.vrde("SL-demo", True)
+        self.assertEqual(result, {"name": "SL-demo", "enabled": True, "port": 3389, "address": "127.0.0.1"})
+
+    def test_disable_clears_port_and_address(self):
+        result = self.lab.vrde("SL-demo", False)
+        self.assertEqual(result, {"name": "SL-demo", "enabled": False, "port": None, "address": None})
+
+    def test_rejects_invalid_port(self):
+        with self.assertRaises(LabError):
+            self.lab.vrde("SL-demo", True, port=0)
+        with self.assertRaises(LabError):
+            self.lab.vrde("SL-demo", True, port=70000)
+
+    def test_rejects_non_lab_vm_name(self):
+        with self.assertRaises(LabError):
+            self.lab.vrde("not-a-lab-vm", True)
+
+
+class MemdumpDryRunTests(unittest.TestCase):
+    def setUp(self):
+        self.vbox = VBox("VBoxManage", dry_run=True)
+        self.lab = Lab(LabConfig(), self.vbox)
+
+    def test_default_output_path_under_runs_memdumps(self):
+        result = self.lab.memdump("SL-demo")
+        self.assertEqual(result["name"], "SL-demo")
+        out = Path(result["out"])
+        self.assertEqual(out.parent.name, "memdumps")
+        self.assertTrue(out.name.startswith("SL-demo-"))
+        self.assertTrue(out.name.endswith(".elf"))
+
+    def test_explicit_output_path_honored(self):
+        target = Path("/tmp/custom-dump.elf")
+        result = self.lab.memdump("SL-demo", out=target)
+        self.assertEqual(result["out"], str(target))
+
+    def test_rejects_non_lab_vm_name(self):
+        with self.assertRaises(LabError):
+            self.lab.memdump("not-a-lab-vm")
+
+    def test_dispatches_debugvm_dumpvmcore(self):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args):
+                calls.append(args)
+                return super().run(*args)
+
+        lab = Lab(LabConfig(), RecordingVBox("VBoxManage", dry_run=True))
+        lab.memdump("SL-demo", out=Path("/tmp/x.elf"))
+        self.assertIn(("debugvm", "SL-demo", "dumpvmcore", "--filename=/tmp/x.elf"), calls)
+
+
+class PanicTests(unittest.TestCase):
+    """Lab.panic() never touches real VBoxManage here -- FakeVBox maps the
+    exact command tuples panic() is expected to issue to canned output, so
+    these tests catch a change in call shape (e.g. wrong args order) the
+    same way the real dry-run smoke tests catch it elsewhere."""
+
+    def _make_lab(self, responses, failures=None):
+        failures = failures or {}
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                if args in failures:
+                    raise LabError(failures[args])
+                if args in responses:
+                    return responses[args]
+                raise AssertionError(f"unexpected VBoxManage call: {args}")
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
+
+    def test_powers_off_running_vms_and_reports_already_stopped(self):
+        lab = self._make_lab({
+            ("list", "vms"): '"SL-demo" {uuid-1}\n"SL-quiet" {uuid-2}\n',
+            ("showvminfo", "SL-demo", "--machinereadable"): 'VMState="running"\n',
+            ("showvminfo", "SL-quiet", "--machinereadable"): 'VMState="poweroff"\n',
+            ("controlvm", "SL-demo", "poweroff"): "",
+        })
+        results = lab.panic()
+        by_name = {r["name"]: r for r in results}
+        self.assertEqual(by_name["SL-demo"]["action"], "powered-off")
+        self.assertEqual(by_name["SL-demo"]["was"], "running")
+        self.assertEqual(by_name["SL-quiet"]["action"], "already-stopped")
+
+    def test_ignores_vms_outside_the_lab_prefix(self):
+        lab = self._make_lab({
+            ("list", "vms"): '"SL-demo" {uuid-1}\n"ImportantPersonalVM" {uuid-2}\n',
+            ("showvminfo", "SL-demo", "--machinereadable"): 'VMState="poweroff"\n',
+        })
+        results = lab.panic()
+        self.assertEqual([r["name"] for r in results], ["SL-demo"])
+
+    def test_reports_failure_without_raising(self):
+        lab = self._make_lab(
+            {
+                ("list", "vms"): '"SL-demo" {uuid-1}\n',
+                ("showvminfo", "SL-demo", "--machinereadable"): 'VMState="running"\n',
+            },
+            failures={("controlvm", "SL-demo", "poweroff"): "simulated VBoxManage failure"},
+        )
+        results = lab.panic()
+        self.assertEqual(results[0]["action"], "FAILED")
+        self.assertIn("simulated VBoxManage failure", results[0]["detail"])
+
+    def test_no_vms_returns_empty_list(self):
+        lab = self._make_lab({("list", "vms"): ""})
+        self.assertEqual(lab.panic(), [])
+
+    def test_dry_run_reports_nothing_to_stop(self):
+        # vm_names() itself short-circuits to [] in dry-run (it can't
+        # enumerate without really calling VBoxManage) -- panic should
+        # just naturally report nothing to do rather than erroring.
+        lab = Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+        self.assertEqual(lab.panic(), [])
+
+
+class AutoPanicCheckTests(unittest.TestCase):
+    def _make_lab(self, responses, failures=None):
+        failures = failures or {}
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                if args in failures:
+                    raise LabError(failures[args])
+                if args in responses:
+                    return responses[args]
+                raise AssertionError(f"unexpected VBoxManage call: {args}")
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
+
+    def test_running_state_is_left_alone(self):
+        lab = self._make_lab({("showvminfo", "SL-demo", "--machinereadable"): 'VMState="running"\n'})
+        result = lab.auto_panic_check("SL-demo")
+        self.assertEqual(result, {"name": "SL-demo", "action": "ok", "state": "running"})
+
+    def test_stuck_state_triggers_poweroff(self):
+        lab = self._make_lab({
+            ("showvminfo", "SL-demo", "--machinereadable"): 'VMState="stuck"\n',
+            ("controlvm", "SL-demo", "poweroff"): "",
+        })
+        result = lab.auto_panic_check("SL-demo")
+        self.assertEqual(result["action"], "powered-off")
+        self.assertEqual(result["trigger"], "state=stuck")
+
+    def test_poweroff_failure_is_reported_not_raised(self):
+        lab = self._make_lab(
+            {("showvminfo", "SL-demo", "--machinereadable"): 'VMState="stuck"\n'},
+            failures={("controlvm", "SL-demo", "poweroff"): "simulated failure"},
+        )
+        result = lab.auto_panic_check("SL-demo")
+        self.assertEqual(result["action"], "FAILED")
+        self.assertIn("simulated failure", result["detail"])
+
+    def test_rejects_non_lab_vm_name(self):
+        lab = Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+        with self.assertRaises(LabError):
+            lab.auto_panic_check("NotALabVm")
+
+
+class CmdWatchTests(unittest.TestCase):
+    def test_reports_state_without_auto_panic_and_respects_max_checks(self):
+        import io
+        from contextlib import redirect_stdout
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                return 'VMState="running"\n'
+
+        lab = Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = lab_module.cmd_watch(lab, "SL-demo", interval=0, auto_panic=False, max_checks=2)
+        self.assertEqual(result, 0)
+        self.assertEqual(buf.getvalue().count("state=running"), 2)
+
+    def test_auto_panic_reports_powered_off_once_stuck(self):
+        import io
+        from contextlib import redirect_stdout
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                if args[0] == "showvminfo":
+                    return 'VMState="stuck"\n'
+                return ""
+
+        lab = Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            lab_module.cmd_watch(lab, "SL-demo", interval=0, auto_panic=True, max_checks=1)
+        self.assertIn("auto-panic powered it off", buf.getvalue())
+
+
+class CmdQuarantineTests(unittest.TestCase):
+    def test_writes_into_root_quarantine_dir_and_logs_audit_entry(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "suspicious.exe"
+            source.write_bytes(b"payload")
+            old_root = lab_module.ROOT
+            lab_module.ROOT = Path(tmp)
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    result = lab_module.cmd_quarantine(source, keep=False, note="from a test")
+                self.assertEqual(result, 0)
+                self.assertTrue((Path(tmp) / "quarantine").exists())
+                self.assertIn("Quarantined", buf.getvalue())
+            finally:
+                lab_module.ROOT = old_root
+
+
+class CmdTransferInTests(unittest.TestCase):
+    def _run(self, tmp, monkeypatch_input=None, **kwargs):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        source = Path(tmp) / "payload.bin"
+        source.write_bytes(b"not actually malware")
+        old_root = lab_module.ROOT
+        lab_module.ROOT = Path(tmp)
+        try:
+            lab = Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+            buf = io.StringIO()
+            input_patch = patch("builtins.input", return_value=monkeypatch_input or "")
+            with input_patch, redirect_stdout(buf):
+                result = lab_module.cmd_transfer_in(
+                    lab, LabConfig(), source, kwargs.get("vm_name", "SL-demo"),
+                    Path(tmp) / "staging", kwargs.get("name"),
+                    kwargs.get("yes", False), kwargs.get("notify", False),
+                )
+            return result, buf.getvalue()
+        finally:
+            lab_module.ROOT = old_root
+
+    def test_yes_flag_skips_prompt_and_transfers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out = self._run(tmp, yes=True)
+            self.assertEqual(result, 0)
+            self.assertIn("Transferred", out)
+            self.assertTrue((Path(tmp) / "staging" / "payload.bin").exists())
+
+    def test_declining_the_prompt_cancels_and_stages_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out = self._run(tmp, monkeypatch_input="n")
+            self.assertEqual(result, 1)
+            self.assertIn("cancelled", out)
+            self.assertFalse((Path(tmp) / "staging" / "payload.bin").exists())
+
+    def test_confirmation_shows_hash_size_and_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, out = self._run(tmp, yes=True)
+            self.assertIn("SHA-256", out)
+            self.assertIn("SL-demo", out)
+            self.assertIn("20 bytes", out)  # len(b"not actually malware")
+
+    def test_rejects_non_lab_vm_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(LabError):
+                self._run(tmp, yes=True, vm_name="NotALabVm")
+
+
+class InetsimControlTests(unittest.TestCase):
+    def setUp(self):
+        self.vbox = VBox("VBoxManage", dry_run=True)
+
+    def test_no_host_configured_raises(self):
+        lab = Lab(LabConfig(), self.vbox)
+        with self.assertRaises(LabError):
+            lab.inetsim_control("start", host=None, user=None, key=None, dry_run=True)
+
+    def test_unknown_action_raises(self):
+        lab = Lab(LabConfig(inetsim_host="10.60.0.2"), self.vbox)
+        with self.assertRaises(LabError):
+            lab.inetsim_control("reboot", host=None, user=None, key=None, dry_run=True)
+
+    def test_explicit_host_overrides_config(self):
+        lab = Lab(LabConfig(inetsim_host="10.60.0.2"), self.vbox)
+        result = lab.inetsim_control("start", host="10.60.0.9", user=None, key=None, dry_run=True)
+        self.assertEqual(result["host"], "10.60.0.9")
+
+    def test_dry_run_builds_ssh_command_without_executing(self):
+        lab = Lab(LabConfig(inetsim_host="10.60.0.2", inetsim_ssh_user="analyst"), self.vbox)
+        result = lab.inetsim_control("stop", host=None, user=None, key=None, dry_run=True)
+        self.assertEqual(result, {"action": "stop", "host": "10.60.0.2", "state": "stopped"})
+
+    def test_status_dispatches_is_active_over_ssh(self):
+        calls = []
+
+        class RecordingSSH(lab_module.SSHRunner):
+            def run(self, remote_command):
+                calls.append(remote_command)
+                return "active\n"
+
+        original = lab_module.SSHRunner
+        lab_module.SSHRunner = RecordingSSH
+        try:
+            lab = Lab(LabConfig(inetsim_host="10.60.0.2"), self.vbox)
+            result = lab.inetsim_control("status", host=None, user=None, key=None, dry_run=False)
+        finally:
+            lab_module.SSHRunner = original
+        self.assertEqual(result["state"], "active")
+        self.assertIn("systemctl is-active inetsim", calls[0])
+
+    def test_start_dispatches_systemctl_start_over_ssh(self):
+        calls = []
+
+        class RecordingSSH(lab_module.SSHRunner):
+            def run(self, remote_command):
+                calls.append(remote_command)
+                return ""
+
+        original = lab_module.SSHRunner
+        lab_module.SSHRunner = RecordingSSH
+        try:
+            lab = Lab(LabConfig(inetsim_host="10.60.0.2"), self.vbox)
+            lab.inetsim_control("start", host=None, user=None, key=None, dry_run=False)
+        finally:
+            lab_module.SSHRunner = original
+        self.assertEqual(calls, ["sudo systemctl start inetsim"])
+
+
+class SSHRunnerTests(unittest.TestCase):
+    def test_dry_run_prints_plan_without_subprocess(self):
+        runner = lab_module.SSHRunner("10.60.0.2", "root", key=None, dry_run=True)
+        # Should not raise even though no real `ssh` call happens, and
+        # should not touch subprocess at all in dry-run mode.
+        self.assertEqual(runner.run("systemctl status inetsim"), "")
+
+    def test_key_flag_included_when_given(self):
+        import io
+        from contextlib import redirect_stdout
+        runner = lab_module.SSHRunner("10.60.0.2", "root", key="/home/me/.ssh/id_ed25519", dry_run=True)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            runner.run("whoami")
+        self.assertIn("/home/me/.ssh/id_ed25519", buf.getvalue())
+
+    def test_missing_ssh_binary_raises_lab_error(self):
+        runner = lab_module.SSHRunner("10.60.0.2", "root", dry_run=False)
+        # Extremely unlikely `ssh` is missing in CI, so instead verify the
+        # FileNotFoundError path is wired to LabError by forcing it.
+        import subprocess as subprocess_module
+        original_run = subprocess_module.run
+
+        def fake_run(*args, **kwargs):
+            raise FileNotFoundError("no ssh")
+
+        subprocess_module.run = fake_run
+        try:
+            with self.assertRaises(LabError):
+                runner.run("true")
+        finally:
+            subprocess_module.run = original_run
+
+
+def _create_args(**overrides):
+    defaults = dict(name="test", base_vm=None, snapshot=None, cpus=None, memory_mb=None,
+                     network=None, i_understand_the_risk=False)
+    defaults.update(overrides)
+    return argparse.Namespace(**defaults)
+
+
+class NetworkProfileEnforcementTests(unittest.TestCase):
+    """Lab.create() resolves --network through network_profiles and should
+    refuse the high-risk profile unless the caller explicitly acknowledges it."""
+
+    def setUp(self):
+        self.config = LabConfig()
+        self.vbox = VBox("VBoxManage", dry_run=True)
+        self.lab = Lab(self.config, self.vbox)
+
+    def test_monitored_nat_without_flag_is_refused(self):
+        with self.assertRaises(LabError):
+            self.lab.create(_create_args(network="monitored-nat"))
+
+    def test_legacy_nat_alias_without_flag_is_also_refused(self):
+        with self.assertRaises(LabError):
+            self.lab.create(_create_args(network="nat"))
+
+    def test_monitored_nat_with_flag_is_allowed(self):
+        self.lab.create(_create_args(network="monitored-nat", i_understand_the_risk=True))
+
+    def test_air_gapped_needs_no_flag(self):
+        self.lab.create(_create_args(network="air-gapped"))
+
+    def test_default_isolated_profile_needs_no_flag(self):
+        self.lab.create(_create_args(network=None))
+
+    def test_unknown_network_profile_raises(self):
+        with self.assertRaises(LabError):
+            self.lab.create(_create_args(network="totally-made-up"))
+
+
+class HardenDryRunTests(unittest.TestCase):
+    """harden() should build its plan and run through the VBox call path even
+    under dry-run, without needing a real VM or VBoxManage installed."""
+
+    def setUp(self):
+        self.config = LabConfig()
+        self.vbox = VBox("VBoxManage", dry_run=True)
+        self.lab = Lab(self.config, self.vbox)
+
+    def test_dry_run_harden_does_not_raise(self):
+        result = self.lab.harden("SL-demo", mac=None)
+        self.assertIn("mac", result)
+        self.assertEqual(len(result["mac"]), 12)
+
+    def test_dry_run_harden_with_explicit_mac(self):
+        result = self.lab.harden("SL-demo", mac="AABBCCDDEEFF")
+        self.assertEqual(result["mac"], "AABBCCDDEEFF")
+
+
+class BenchmarkDryRunTests(unittest.TestCase):
+    """benchmark() should run its full command sequence and shape its result
+    correctly under dry-run, without needing a real VM."""
+
+    def setUp(self):
+        self.vbox = VBox("VBoxManage", dry_run=True)
+
+    def test_dry_run_benchmark_shape(self):
+        lab = Lab(LabConfig(), self.vbox)
+        result = lab.benchmark("SL-demo")
+        self.assertEqual(result["name"], "SL-demo")
+        self.assertIn("note", result)
+        expected_labels = {
+            "snapshot_take", "snapshot_restore", "start_dispatch",
+            "stop_dispatch", "report_dispatch", "snapshot_delete",
+        }
+        self.assertEqual(set(result["timings_seconds"]), expected_labels)
+        for seconds in result["timings_seconds"].values():
+            self.assertIsInstance(seconds, float)
+        self.assertEqual(result["budget_failures"], [])
+        self.assertIsNone(result["disk_bytes"])  # dry-run never touches disk
+
+    def test_budget_failure_detected(self):
+        # An impossible (negative) budget guarantees every timing "fails",
+        # proving the comparison logic runs and is wired to config.
+        config = LabConfig(perf_budgets={"snapshot_take": -1.0})
+        lab = Lab(config, self.vbox)
+        result = lab.benchmark("SL-demo")
+        self.assertTrue(any("snapshot_take" in f for f in result["budget_failures"]))
+
+    def test_rejects_non_lab_vm_name(self):
+        lab = Lab(LabConfig(), self.vbox)
+        with self.assertRaises(LabError):
+            lab.benchmark("not-a-lab-vm")
+
+
+class StaleVmsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.runs_dir = Path(self.tmp.name) / "runs"
+        self.runs_dir.mkdir()
+        self._orig_root = lab_module.ROOT
+        lab_module.ROOT = Path(self.tmp.name)
+        self.addCleanup(self._restore_root)
+        self.config = LabConfig()
+        self.vbox = VBox("VBoxManage", dry_run=True)
+        self.lab = Lab(self.config, self.vbox)
+
+    def _restore_root(self):
+        lab_module.ROOT = self._orig_root
+
+    def _write_manifest(self, name, age_days):
+        created = datetime.now(timezone.utc) - timedelta(days=age_days)
+        data = {"name": name, "created_utc": created.isoformat()}
+        (self.runs_dir / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_flags_only_vms_past_threshold(self):
+        self._write_manifest("SL-old", age_days=30)
+        self._write_manifest("SL-new", age_days=1)
+        stale = self.lab.stale_vms(days=14)
+        names = {entry["name"] for entry in stale}
+        self.assertEqual(names, {"SL-old"})
+
+    def test_empty_when_nothing_stale(self):
+        self._write_manifest("SL-new", age_days=1)
+        self.assertEqual(self.lab.stale_vms(days=14), [])
+
+    def test_no_runs_dir_returns_empty(self):
+        import shutil as _shutil
+        _shutil.rmtree(self.runs_dir)
+        self.assertEqual(self.lab.stale_vms(), [])
+
+    def test_uses_config_default_when_days_omitted(self):
+        self._write_manifest("SL-mid", age_days=20)
+        config = LabConfig(stale_vm_days=10)
+        lab = Lab(config, self.vbox)
+        self.assertEqual(len(lab.stale_vms()), 1)
+
+
+class IsolationReportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.runs_dir = Path(self.tmp.name) / "runs"
+        self.runs_dir.mkdir()
+        self._orig_root = lab_module.ROOT
+        lab_module.ROOT = Path(self.tmp.name)
+        self.addCleanup(self._restore_root)
+        self.lab = Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+
+    def _restore_root(self):
+        lab_module.ROOT = self._orig_root
+
+    def _write_manifest(self, name, **overrides):
+        data = {
+            "name": name,
+            "purpose": "analysis",
+            "network_profile": "isolated-intnet",
+            "data_channels": {"clipboard": False, "drag_and_drop": False,
+                               "shared_folders": False, "usb": False},
+        }
+        data.update(overrides)
+        (self.runs_dir / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_clean_vm_has_no_concerns(self):
+        self._write_manifest("SL-clean")
+        report = self.lab.isolation_report()
+        self.assertEqual(len(report), 1)
+        self.assertTrue(report[0]["clean"])
+        self.assertEqual(report[0]["concerns"], [])
+
+    def test_clipboard_enabled_is_flagged(self):
+        self._write_manifest("SL-loose", data_channels={"clipboard": True, "drag_and_drop": False,
+                                                          "shared_folders": False, "usb": False})
+        report = self.lab.isolation_report()
+        self.assertFalse(report[0]["clean"])
+        self.assertTrue(any("clipboard" in c for c in report[0]["concerns"]))
+
+    def test_high_risk_network_is_flagged(self):
+        self._write_manifest("SL-risky", network_profile="monitored-nat")
+        report = self.lab.isolation_report()
+        self.assertFalse(report[0]["clean"])
+        self.assertTrue(any("high-risk" in c for c in report[0]["concerns"]))
+
+    def test_no_runs_dir_returns_empty(self):
+        import shutil as _shutil
+        _shutil.rmtree(self.runs_dir)
+        self.assertEqual(self.lab.isolation_report(), [])
+
+    def test_unknown_network_profile_does_not_raise(self):
+        self._write_manifest("SL-odd", network_profile="something-made-up")
+        report = self.lab.isolation_report()
+        self.assertEqual(report[0]["network_risk"], "unknown")
+
+
+class CmdVerifyIsolationTests(unittest.TestCase):
+    def test_prints_clean_and_flagged_entries(self):
+        import io
+        from contextlib import redirect_stdout
+
+        class FakeLab:
+            def isolation_report(self):
+                return [
+                    {"name": "SL-clean", "purpose": "analysis", "network_profile": "isolated-intnet",
+                     "network_risk": "low", "data_channels": {}, "concerns": [], "clean": True},
+                    {"name": "SL-loose", "purpose": "testing", "network_profile": "monitored-nat",
+                     "network_risk": "high", "data_channels": {}, "concerns": ["clipboard enabled"],
+                     "clean": False},
+                ]
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = lab_module.cmd_verify_isolation(FakeLab())
+        self.assertEqual(result, 0)
+        out = buf.getvalue()
+        self.assertIn("SL-clean", out)
+        self.assertIn("SL-loose", out)
+        self.assertIn("clipboard enabled", out)
+
+    def test_no_manifests_reports_nothing_to_check(self):
+        import io
+        from contextlib import redirect_stdout
+
+        class FakeLab:
+            def isolation_report(self):
+                return []
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            lab_module.cmd_verify_isolation(FakeLab())
+        self.assertIn("nothing to check", buf.getvalue())
+
+
+class CmdStatusTests(unittest.TestCase):
+    def test_status_runs_without_error_on_fresh_config(self):
+        import io
+        from contextlib import redirect_stdout
+        from lab import cmd_status
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = cmd_status(LabConfig())
+        self.assertEqual(result, 0)
+        self.assertIn("VBoxManage", buf.getvalue())
+
+
+class CmdBaseImagesTests(unittest.TestCase):
+    def test_shows_setup_hint_when_none_configured(self):
+        import io
+        from contextlib import redirect_stdout
+        from lab import cmd_base_images
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = cmd_base_images(LabConfig())
+        self.assertEqual(result, 0)
+        self.assertIn("No named base images configured", buf.getvalue())
+
+    def test_lists_configured_images(self):
+        import io
+        from contextlib import redirect_stdout
+        from lab import cmd_base_images
+        config = LabConfig(base_images={
+            "win11": {"base_vm": "Win11Base", "base_snapshot": "clean"},
+            "ubuntu": {"base_vm": "UbuntuBase", "base_snapshot": "clean"},
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = cmd_base_images(config)
+        self.assertEqual(result, 0)
+        output = buf.getvalue()
+        self.assertIn("win11", output)
+        self.assertIn("Win11Base", output)
+        self.assertIn("ubuntu", output)
+
+
+class AnsiColorTests(unittest.TestCase):
+    """_Ansi/c_* must never corrupt plain text -- color is a pure overlay,
+    and output has to stay usable both piped (NO_COLOR-style) and on a
+    real terminal."""
+
+    def setUp(self):
+        self._saved = lab_module._Ansi.enabled
+
+    def tearDown(self):
+        lab_module._Ansi.enabled = self._saved
+
+    def test_disabled_passes_text_through_unchanged(self):
+        lab_module._Ansi.enabled = False
+        self.assertEqual(lab_module.c_ok("hello"), "hello")
+        self.assertEqual(lab_module.c_bold("hello"), "hello")
+        self.assertEqual(lab_module.c_risk("high"), "high")
+
+    def test_enabled_wraps_with_ansi_codes_and_resets(self):
+        lab_module._Ansi.enabled = True
+        wrapped = lab_module.c_ok("hello")
+        self.assertIn("hello", wrapped)
+        self.assertTrue(wrapped.startswith("\x1b["))
+        self.assertTrue(wrapped.endswith("\x1b[0m"))
+
+    def test_configure_respects_no_color_env_var(self):
+        import os
+        old = os.environ.get("NO_COLOR")
+        os.environ["NO_COLOR"] = "1"
+        try:
+            lab_module._Ansi.configure(no_color_flag=False)
+            self.assertFalse(lab_module._Ansi.enabled)
+        finally:
+            if old is None:
+                os.environ.pop("NO_COLOR", None)
+            else:
+                os.environ["NO_COLOR"] = old
+
+    def test_configure_respects_explicit_flag_even_with_tty(self):
+        lab_module._Ansi.configure(no_color_flag=True)
+        self.assertFalse(lab_module._Ansi.enabled)
+
+    def test_status_row_alignment_is_unaffected_by_color(self):
+        lab_module._Ansi.enabled = False
+        plain = lab_module._status_row("Label", "value")
+        lab_module._Ansi.enabled = True
+        colored = lab_module._status_row("Label", "value")
+        # Strip ANSI codes and the two should match exactly -- color must
+        # never shift where "value" lands.
+        import re as _re
+        stripped = _re.sub(r"\x1b\[[0-9;]*m", "", colored)
+        self.assertEqual(plain, stripped)
+
+
+class GatherDashboardDataTests(unittest.TestCase):
+    def test_returns_expected_shape_on_fresh_config(self):
+        data = lab_module.gather_dashboard_data(LabConfig(), probe_live_state=False)
+        for key in ("generated_utc", "vboxmanage_found", "default_network",
+                    "vms", "network_profiles", "recent_activity"):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["vms"], list)
+        self.assertIsInstance(data["network_profiles"], list)
+        self.assertGreater(len(data["network_profiles"]), 0)
+
+    def test_picks_up_a_vm_manifest_without_vboxmanage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runs").mkdir()
+            (root / "runs" / "SL-demo.json").write_text(json.dumps({
+                "name": "SL-demo", "created_utc": datetime.now(timezone.utc).isoformat(),
+                "base_vm": "Win11Base", "network_profile": "isolated-intnet",
+                "purpose": "analysis", "data_channels": {"clipboard": False, "drag_and_drop": False},
+            }), encoding="utf-8")
+            old_root = lab_module.ROOT
+            lab_module.ROOT = root
+            try:
+                data = lab_module.gather_dashboard_data(LabConfig(), probe_live_state=False)
+            finally:
+                lab_module.ROOT = old_root
+            self.assertEqual(len(data["vms"]), 1)
+            self.assertEqual(data["vms"][0]["name"], "SL-demo")
+            self.assertEqual(data["vms"][0]["state"], "unknown")
+
+
+class CmdDashboardTests(unittest.TestCase):
+    def test_writes_html_file_and_reports_counts(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "dashboard.html"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                result = lab_module.cmd_dashboard(LabConfig(), out_path, open_browser=False)
+            self.assertEqual(result, 0)
+            self.assertTrue(out_path.exists())
+            content = out_path.read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", content)
+            self.assertIn("sandbox-lab", content)
+
+    def test_open_flag_calls_webbrowser_open(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "dashboard.html"
+            buf = io.StringIO()
+            with mock.patch("webbrowser.open") as mock_open:
+                with redirect_stdout(buf):
+                    lab_module.cmd_dashboard(LabConfig(), out_path, open_browser=True)
+                mock_open.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

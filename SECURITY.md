@@ -1,0 +1,49 @@
+# Security model
+
+## Important limitation
+
+No VM makes execution of hostile software completely safe. Hypervisor escapes, kernel exploits, network attacks, misconfiguration, and analyst mistakes remain possible. **Snapshots and detection alerts are recovery/observability features, not isolation boundaries.**
+
+## Two separate profiles
+
+1. **Local VirtualBox controller (`lab.py`)** — for ordinary, lower-risk application testing only. It is not a replacement for a dedicated malware-analysis system.
+2. **High-risk analysis** — use a separate physical Linux host, preferably on an isolated lab VLAN, with CAPEv2 + KVM. Do not run this workload on a personal workstation containing accounts, browser sessions, source code, SSH agents, password managers, or shared drives.
+
+## Default protections in the local controller
+
+- Networking is an internal VirtualBox network (`intnet`) with no internet route. NAT requires an explicit `--network nat`; `none` is also supported.
+- Linked clones are created only from a named clean snapshot.
+- Clipboard, clipboard file transfer, drag-and-drop, audio, and USB are disabled.
+- Any inherited machine shared folders are removed after cloning.
+- Teardown is restricted to names with the lab prefix and requires `--yes`.
+- Commands use argument arrays, never `shell=True`.
+- Resource limits prevent accidental oversized VMs.
+- No background agent, SIEM, web server, or Docker stack is required.
+
+## Required operating rules
+
+- Never sign in to real accounts or reuse real credentials inside an analysis VM.
+- Keep the host and hypervisor patched. Use a separate unprivileged host user for lab work.
+- Do not enable writable host shares, host-to-guest clipboard, USB passthrough, or bidirectional drag-and-drop.
+- Do not expose guest services to the LAN or internet. NAT can permit scanning, spam, C2 traffic, and attacks on other systems.
+- Prefer offline execution with INetSim/FakeNet-NG on an isolated segment. Any live egress needs a dedicated firewall, explicit allow rules, and monitoring.
+- Treat samples, memory dumps, PCAPs, screenshots, logs, and extracted reports as potentially hostile. Do not open them in everyday desktop applications.
+- Do not copy files back to the host merely because an alert did not fire. Lack of detection is not proof of safety.
+- Keep evidence on the analysis host or a dedicated evidence store. Export the minimum required, preferably hashes and text reports rather than binaries.
+- Use a harmless canary to test the controller and alerts. Do not download a miner to validate monitoring.
+
+## High-risk reference profile
+
+The current CAPEv2 documentation recommends KVM and Ubuntu 24.04 LTS, with Windows 10 or Windows 11 23H2 targets. CAPE also states that only its rooter should run as root. Follow the official installation and configuration documentation rather than blindly executing third-party setup scripts.
+
+## "Nested VM" / "self-destruct" — what's actually true
+
+These come up a lot, so stated plainly:
+
+- **Nesting a VM inside a VM does not add a security boundary.** Both layers ultimately share the same physical CPU, the same host kernel, and the same VirtualBox/hypervisor code. A VM-escape exploit that breaks out of the inner VM lands in the outer VM, which is running on the *same host* as everything else — it has not reached a second, independent machine. The one thing that actually adds a boundary is a **separate physical host** (see "Two separate profiles" above), because that's the only point where the shared kernel/hypervisor assumption breaks. Nesting is useful for other reasons (testing a hypervisor, running CI), just not this one — don't rely on it for containment.
+- **"Self-destruct" exists here as `lab.py panic`** (an immediate, no-confirmation poweroff of every lab VM) and **`lab.py watch --auto-panic`** (an automatic poweroff when VirtualBox reports a VM as `stuck`). Both are real and both work, but neither is a guarantee: they react to a VM that has already crashed or hung, or to a human/script noticing something and running `panic`. Nothing here detects an in-progress host compromise or a VM-escape exploit *while it's happening* — by the time a hypervisor-level exploit has worked, the attacker is potentially already running code at the host's privilege level, where a guest-side kill switch has no purchase. If that risk matters for what you're analyzing, that's exactly the case the separate-physical-host profile exists for.
+- **The actual "no data leaks to the host" control already in place** is structural, not reactive: `create()` disables clipboard, clipboard file transfer, drag-and-drop, audio, and USB, and removes inherited shared folders — there is no VM-to-host data channel at all, by design, for an ordinary lab VM. `lab.py transfer-in` is the one deliberate exception, and it only goes host-to-VM (one-way), requires an explicit confirmation (or `--yes`), and can fire a webhook notification. There is still no path for a guest to push data back to the host.
+
+## Hardening: what's covered and what isn't
+
+`lab.py harden` spoofs the VirtualBox fingerprints malware checks for most often (MITRE ATT&CK T1497.001): the MAC OUI, BIOS/DMI strings, disk model name, and — with `--paravirt none` — the CPUID hypervisor-present bit and hypervisor vendor leaf (the officially-confirmed VirtualBox fix for that specific, heavily-used check). Running `lab.py harden <name>` (or `doctor`) prints the current list of known gaps this does **not** close — ACPI table OEM IDs, CPU feature/model spoofing, user-activity-pattern checks, and Guest Additions' own artifacts — rather than letting "hardened" imply more than it does. Treat a hardened VM the same as an unhardened one from a containment standpoint; hardening buys *visibility into real malware behavior* (a sample that would otherwise sandbox-evade and sit idle), not safety.
