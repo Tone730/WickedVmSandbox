@@ -86,7 +86,8 @@ class ToolHandlerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "sample.txt"
             sample.write_bytes(b"hello world")
-            tools = mcp_server.build_tools(_config(), allow_actions=False)
+            # allowlist root: triage only accepts files under file_root
+            tools = mcp_server.build_tools(_config(), allow_actions=False, file_root=Path(tmp))
             result = tools["lab_triage_file"].handler({"file_path": str(sample)})
         self.assertNotIn("isError", result)
         payload = json.loads(result["content"][0]["text"])

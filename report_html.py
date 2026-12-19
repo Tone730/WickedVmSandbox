@@ -9,6 +9,8 @@ no external CSS/JS dependency.
 from __future__ import annotations
 
 import html
+import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -30,9 +32,13 @@ code { background: #eee; padding: 0.1rem 0.3rem; border-radius: 3px; }
 
 
 def _score_class(score: Any) -> str:
+    if isinstance(score, bool):
+        return ""
     try:
         value = float(score)
     except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(value):
         return ""
     if value >= 7:
         return "high"
@@ -41,21 +47,45 @@ def _score_class(score: Any) -> str:
     return "low"
 
 
+def _as_list(value: Any) -> list:
+    """None -> []; a bare string is one item, not an iterable of
+    characters; other non-list/tuple values -> []."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _severity_class(value: Any) -> str:
+    # Only a plain int severity may reach the class attribute; anything
+    # else (strings with quotes/spaces, floats, dicts) gets a neutral
+    # class -- the raw value is still shown, escaped, as cell text.
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9:
+        return f"sev-{value}"
+    return "sev-unknown"
+
+
 def _escape(value: Any) -> str:
     return html.escape(str(value)) if value is not None else ""
 
 
 def render_html(summary: dict[str, Any]) -> str:
+    if not isinstance(summary, dict):
+        summary = {}
     score_class = _score_class(summary.get("score"))
-    signatures = summary.get("signatures") or []
+    signatures = [sig for sig in _as_list(summary.get("signatures"))
+                  if isinstance(sig, dict)]
     sig_rows = "".join(
-        f'<tr><td class="sev-{_escape(sig.get("severity"))}">{_escape(sig.get("severity"))}</td>'
+        f'<tr><td class="{_severity_class(sig.get("severity"))}">{_escape(sig.get("severity"))}</td>'
         f"<td>{_escape(sig.get('name'))}</td><td>{_escape(sig.get('description'))}</td></tr>"
         for sig in signatures
     ) or '<tr><td colspan="3" class="empty">No signatures triggered</td></tr>'
 
-    hosts = summary.get("network_hosts") or []
-    domains = summary.get("network_domains") or []
+    hosts = _as_list(summary.get("network_hosts"))
+    domains = _as_list(summary.get("network_domains"))
     hosts_html = "".join(f"<li><code>{_escape(h)}</code></li>" for h in hosts) or '<li class="empty">none</li>'
     domains_html = "".join(f"<li><code>{_escape(d)}</code></li>" for d in domains) or '<li class="empty">none</li>'
 
@@ -93,6 +123,12 @@ files, extracted binaries, or raw report content are included here.</em></p>
 
 
 def write_html(summary: dict[str, Any], dest_path: Path) -> Path:
+    dest_path = Path(dest_path)
+    if dest_path.is_symlink():
+        raise OSError(f"Refusing to write report HTML through symlink: {dest_path}")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    dest_path.write_text(render_html(summary), encoding="utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dest_path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(render_html(summary))
     return dest_path

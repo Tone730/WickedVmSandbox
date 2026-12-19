@@ -4,6 +4,33 @@ The condensed version. For the full picture, see README.md; for exact
 VBoxManage flags and config fields, the module docstrings are the source of
 truth.
 
+## Test a file (the headline flow)
+
+Two commands cover most of what this tool is for:
+
+```sh
+# Malicious-findings verdict report -- no VM, file NEVER executed.
+# ClamAV local by default, VirusTotal hash lookup by default when a key
+# is configured (--no-clamav / --no-vt-lookup to skip), MalwareBazaar
+# opt-in (--mb-lookup). Only the SHA-256 ever leaves the machine.
+# Verdict: malicious / suspicious / no_findings / unknown -- never "safe".
+python3 lab.py check somefile.exe
+
+# Test it inside a clean disposable VM: check first, clone + harden,
+# sample arrives on a read-only ISO as the guest DVD, GUI by default,
+# packet capture while YOU copy it to the guest desktop and test it
+# (never auto-executed, never on the host), Enter or --timeout ends it,
+# then screenshot/stop/capture-summary/restore + verdict bundle in reports/.
+python3 lab.py run somefile.exe --os win11
+
+# Summarize a capture afterwards (classic pcap only, not pcapng;
+# flows/DNS/HTTP/TLS-SNI, no TCP reassembly)
+python3 lab.py pcap-summary captures/SL-demo.pcap
+```
+
+`check` needs no VirtualBox at all. `run` needs a base VM (steps 1-4
+below). `--dry-run` on any command prints the plan and mutates nothing.
+
 ## 1. Install prerequisites
 
 - Python 3.10+ (nothing else -- this project has zero third-party
@@ -16,15 +43,18 @@ truth.
 python3 lab.py setup
 ```
 
-This is safe to re-run any time -- it never overwrites an existing
-`config.json`, only fills in what's missing. It will:
+This is safe to re-run any time. If `config.json` already exists it is
+left as-is — the one exception is the VirusTotal-key flow below, which
+writes `vt_api_key` into it when you provide a key. It will:
 - check that `VBoxManage` is on PATH (and tell you what to do if it isn't)
 - create `config.json` from `config.example.json` if you don't have one yet
 - optionally ask for a [VirusTotal](https://www.virustotal.com/gui/join-us)
-  API key (free tier) to enable `triage --vt-lookup` later -- skip this if
-  you don't want it, you can add one any time
-- create the `runs/`, `logs/`, `evidence/`, `staging/`, `reports/`,
-  `captures/`, and `quarantine/` directories this project writes into
+  API key (free tier) to enable the VirusTotal hash lookup (`triage
+  --vt-lookup`, and by default in `check`/`run`) -- skip this if you
+  don't want it, you can add one any time
+- create the `runs/`, `logs/`, `evidence/`, `cape_tasks/`, `staging/`,
+  `reports/`, `captures/`, and `quarantine/` runtime directories (the
+  repo also ships a `configs/` directory; its contents are gitignored)
 
 ## 3. Create a base VM (one-time, in VirtualBox itself)
 
@@ -56,10 +86,14 @@ isolation posture, and tells you plainly what's missing.
 python3 lab.py menu
 ```
 
-An interactive, categorized walkthrough of every command -- the fastest way
-to find what you need without memorizing flags. Or jump straight to:
+An interactive, categorized menu -- `check`/`run`/`pcap-summary` first,
+and only `mcp-server` and `menu` itself aren't listed (45 subcommands
+total). The fastest way to find what you need without memorizing flags.
+Or jump straight to:
 
 ```sh
+python3 lab.py check somefile.exe    # verdict report, no VM, never executes it
+python3 lab.py run somefile.exe      # test it in a clean VM + verdict bundle
 python3 lab.py create test1          # clone a disposable VM (named SL-test1)
 python3 lab.py start SL-test1 --gui  # boot it with a window
 python3 lab.py triage somefile.exe   # static triage before you even touch the VM
@@ -68,12 +102,14 @@ python3 lab.py dashboard --open      # open the browser dashboard
 python3 lab.py panic                 # kill switch: stop every lab VM, now
 ```
 
-### Extra scanners (all opt-in, all independent)
+### Extra scanners
 
-`triage` already does static analysis (type / entropy / hashes / PE
-overview / optional YARA) with no network and no execution. Three more
-scanners layer on top — any combination works, each degrades gracefully
-if it can't reach anything:
+For `triage` these are all opt-in; for `check`/`run` ClamAV and the
+VirusTotal hash lookup are on by default (see the headline flow above)
+and MalwareBazaar stays opt-in. `triage` already does static analysis
+(type / entropy / hashes / PE overview / optional YARA) with no network
+and no execution. Three more scanners layer on top — any combination
+works, each degrades gracefully if it can't reach anything:
 
 ```sh
 python3 lab.py triage somefile.exe --vt-lookup    # VirusTotal hash lookup (needs vt_api_key)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -23,9 +24,45 @@ from pathlib import Path
 
 CHUNK = 1024 * 1024
 
+# A run directory is only "recognized" (counted toward quota, eligible for
+# pruning) if its name matches the run-id scheme record_submission mints:
+# YYYYMMDD-HHMMSS-<12 hex> with an optional -N uniqueness suffix. Anything
+# else that happens to sit under the evidence root (a stray folder, another
+# tool's output) is neither counted nor deleted by quota enforcement.
+_RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{12}(?:-\d+)?$")
+
 
 class EvidenceError(RuntimeError):
     pass
+
+
+def _nofollow_flag() -> int:
+    # O_NOFOLLOW is POSIX-only; Windows has no direct equivalent in os.
+    return getattr(os, "O_NOFOLLOW", 0)
+
+
+def _write_new_file(path: Path, data: bytes) -> None:
+    """Create *path* exclusively, refusing to follow a symlink planted at
+    that location (O_EXCL alone already refuses an existing symlink on
+    POSIX and Windows; O_NOFOLLOW is belt-and-braces where available)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _nofollow_flag()
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def _copy_new_file(source: Path, dest: Path) -> None:
+    """Copy source -> dest, where dest must not already exist in any form
+    (including as a broken symlink, which Path.exists() reports as absent
+    but a plain copy would happily write through)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _nofollow_flag()
+    fd = os.open(dest, flags, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+            shutil.copyfileobj(inp, out, CHUNK)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def sha256_file(path: Path) -> str:
@@ -46,6 +83,18 @@ class EvidenceConfig:
     max_total_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB
     max_runs: int = 100
 
+    def __post_init__(self) -> None:
+        if isinstance(self.max_runs, bool) or not isinstance(self.max_runs, int) \
+                or self.max_runs <= 0:
+            raise ValueError(
+                f"max_runs must be a positive integer, got {self.max_runs!r}")
+        if isinstance(self.max_total_bytes, bool) \
+                or not isinstance(self.max_total_bytes, int) \
+                or self.max_total_bytes < 0:
+            raise ValueError(
+                f"max_total_bytes must be a non-negative integer, "
+                f"got {self.max_total_bytes!r}")
+
 
 class EvidenceStore:
     """Per-run evidence directories, quota- and retention-bounded.
@@ -57,20 +106,31 @@ class EvidenceStore:
     """
 
     def __init__(self, config: EvidenceConfig):
+        # Re-validate in case a config was mutated past the frozen guard.
+        EvidenceConfig(root=config.root,
+                       max_total_bytes=config.max_total_bytes,
+                       max_runs=config.max_runs)
         self.config = config
         self.config.root.mkdir(parents=True, exist_ok=True)
-
-    def _run_dir(self, run_id: str) -> Path:
-        target = self.config.root / run_id
-        target.mkdir(parents=True, exist_ok=True)
-        return target
 
     def record_submission(self, file_path: Path, note: str = "") -> dict:
         if not file_path.is_file():
             raise EvidenceError(f"No such file: {file_path}")
         digest = sha256_file(file_path)
         size = file_path.stat().st_size
-        run_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{digest[:12]}"
+        base_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{digest[:12]}"
+        # Same file recorded twice within one second must not collide and
+        # silently overwrite the first record: claim the directory
+        # exclusively, suffixing -2, -3, ... until one is free.
+        run_id = base_id
+        suffix = 1
+        while True:
+            try:
+                (self.config.root / run_id).mkdir(parents=False, exist_ok=False)
+                break
+            except FileExistsError:
+                suffix += 1
+                run_id = f"{base_id}-{suffix}"
         record = {
             "run_id": run_id,
             "recorded_utc": datetime.now(timezone.utc).isoformat(),
@@ -80,36 +140,71 @@ class EvidenceStore:
             "note": note,
             "host_copy_made": False,
         }
-        run_dir = self._run_dir(run_id)
-        (run_dir / "record.json").write_text(
-            json.dumps(record, indent=2) + "\n", encoding="utf-8"
+        _write_new_file(
+            self.config.root / run_id / "record.json",
+            (json.dumps(record, indent=2) + "\n").encode("utf-8"),
         )
-        self.enforce_quota()
+        removed = self.enforce_quota()
+        # Report quota outcome on the record itself: with a tiny byte
+        # quota the run just recorded can be the one pruned, and the
+        # caller must be able to tell instead of assuming it persisted.
+        record["pruned_run_ids"] = removed
+        record["pruned_by_quota"] = run_id in removed
         return record
 
     def run_ids(self) -> list[str]:
         # Timestamp-prefixed run_ids sort lexicographically == chronologically.
-        return sorted(p.name for p in self.config.root.iterdir() if p.is_dir())
+        # Only recognized run dirs count; symlinks are never followed.
+        try:
+            entries = list(self.config.root.iterdir())
+        except FileNotFoundError:
+            return []
+        return sorted(
+            p.name for p in entries
+            if _RUN_ID_RE.match(p.name) and p.is_dir() and not p.is_symlink()
+        )
 
     def total_bytes(self) -> int:
-        return sum(
-            path.stat().st_size
-            for path in self.config.root.rglob("*")
-            if path.is_file()
-        )
+        total = 0
+        for run_id in self.run_ids():
+            run_dir = self.config.root / run_id
+            for dirpath, dirnames, filenames in os.walk(run_dir, followlinks=False):
+                # Never descend into symlinked subdirectories.
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not (Path(dirpath) / d).is_symlink()
+                ]
+                for name in filenames:
+                    path = Path(dirpath) / name
+                    if path.is_symlink():
+                        continue
+                    try:
+                        total += path.stat().st_size
+                    except OSError:
+                        continue
+        return total
 
     def enforce_quota(self) -> list[str]:
         """Prune oldest runs until under max_runs and max_total_bytes."""
+        EvidenceConfig(root=self.config.root,
+                       max_total_bytes=self.config.max_total_bytes,
+                       max_runs=self.config.max_runs)
         removed: list[str] = []
         ids = self.run_ids()
         while len(ids) > self.config.max_runs:
             removed.append(self._remove_run(ids.pop(0)))
-        while self.total_bytes() > self.config.max_total_bytes and ids:
+        while ids and self.total_bytes() > self.config.max_total_bytes:
             removed.append(self._remove_run(ids.pop(0)))
         return removed
 
     def _remove_run(self, run_id: str) -> str:
-        shutil.rmtree(self.config.root / run_id, ignore_errors=True)
+        if not _RUN_ID_RE.match(run_id):
+            raise EvidenceError(f"Refusing to remove unrecognized run dir: {run_id!r}")
+        target = self.config.root / run_id
+        if target.is_symlink():
+            target.unlink()  # remove the link itself, never its target
+        else:
+            shutil.rmtree(target, ignore_errors=True)
         return run_id
 
 
@@ -121,15 +216,33 @@ def stage_iso_readonly(source: Path, staging_root: Path, name: str | None = None
     so nothing — including a later run of this tool — can quietly
     rewrite it. Attach the staged file to a VM as a read-only optical
     drive via VBoxManage; never as a writable shared folder.
+
+    The destination name is a plain basename: a name containing path
+    separators (``../x``, ``sub/x``, ``C:\\x``) is refused outright rather
+    than silently flattened, so a caller bug or hostile name can never
+    stage a file outside the staging root.
     """
     if not source.is_file():
         raise EvidenceError(f"No such file: {source}")
+    dest_name = name if name is not None else source.name
+    if not isinstance(dest_name, str) or not dest_name \
+            or dest_name in (".", "..") \
+            or "/" in dest_name or "\\" in dest_name \
+            or "\x00" in dest_name \
+            or Path(dest_name).name != dest_name:
+        raise EvidenceError(
+            f"Staging name must be a plain file name, got {dest_name!r}")
     staging_root.mkdir(parents=True, exist_ok=True)
-    dest = staging_root / (name or source.name)
-    if dest.exists():
+    root_resolved = staging_root.resolve()
+    dest = root_resolved / dest_name
+    if dest.parent != root_resolved:
+        raise EvidenceError(f"Refusing to stage outside {root_resolved}: {dest_name!r}")
+    if os.path.lexists(dest):
+        # lexists, not exists: a broken symlink at dest must not be
+        # written through to wherever it points.
         raise EvidenceError(f"{dest} already exists; pass --name or remove it first")
-    shutil.copyfile(source, dest)
-    os.chmod(dest, stat.S_IREAD | stat.S_IRGRP if hasattr(stat, "S_IRGRP") else stat.S_IREAD)
+    _copy_new_file(source, dest)
+    os.chmod(dest, stat.S_IREAD | (stat.S_IRGRP if hasattr(stat, "S_IRGRP") else 0))
     return dest
 
 
@@ -173,15 +286,27 @@ def quarantine_file(source: Path, quarantine_root: Path, keep_original: bool = F
         raise EvidenceError(f"No such file: {source}")
     quarantine_root.mkdir(parents=True, exist_ok=True)
     digest = sha256_file(source)
-    dest_name = source.name + ".vir"
-    dest = quarantine_root / dest_name
-    if dest.exists():
-        dest = quarantine_root / f"{source.name}.{digest[:8]}.vir"
-        if dest.exists():
-            raise EvidenceError(f"{dest} already exists; remove it first")
+    # Pick a destination name whose file, zip, and JSON sidecar are ALL
+    # free (lexists: a planted symlink counts as taken). Sidecar/zip names
+    # are derived from the ACTUAL destination name, so a collision-renamed
+    # quarantine can never overwrite an earlier record or zip.
+    candidates = [source.name + ".vir",
+                  f"{source.name}.{digest[:8]}.vir"]
+    candidates += [f"{source.name}.{digest[:8]}-{n}.vir" for n in range(2, 100)]
+    dest: Path | None = None
+    for candidate in candidates:
+        trial = quarantine_root / candidate
+        if not os.path.lexists(trial) \
+                and not os.path.lexists(quarantine_root / (candidate + ".zip")) \
+                and not os.path.lexists(quarantine_root / (candidate + ".json")):
+            dest = trial
+            break
+    if dest is None:
+        raise EvidenceError(
+            f"No free quarantine name for {source.name!r} in {quarantine_root}")
 
     if keep_original:
-        shutil.copyfile(source, dest)
+        _copy_new_file(source, dest)
     else:
         shutil.move(str(source), str(dest))
     try:
@@ -193,20 +318,25 @@ def quarantine_file(source: Path, quarantine_root: Path, keep_original: bool = F
     zip_tool_used: str | None = None
     resolved_tool = zip_tool or shutil.which("7z") or shutil.which("zip")
     if resolved_tool:
-        zip_path = quarantine_root / (dest_name + ".zip")
+        zip_candidate = quarantine_root / (dest.name + ".zip")
         tool_name = Path(resolved_tool).stem.lower()
         if "7z" in tool_name:
             command = [resolved_tool, "a", "-tzip", f"-p{QUARANTINE_ZIP_PASSWORD}",
-                       "-mem=ZipCrypto", str(zip_path), str(dest)]
+                       "-mem=ZipCrypto", str(zip_candidate), str(dest)]
         else:
-            command = [resolved_tool, "-P", QUARANTINE_ZIP_PASSWORD, "-j", str(zip_path), str(dest)]
+            command = [resolved_tool, "-P", QUARANTINE_ZIP_PASSWORD, "-j",
+                       str(zip_candidate), str(dest)]
         try:
             result = subprocess.run(command, check=False, capture_output=True,
-                                     text=True, encoding="utf-8", errors="replace", shell=False)
-            if result.returncode == 0 and zip_path.exists():
+                                     text=True, encoding="utf-8", errors="replace",
+                                     shell=False, stdin=subprocess.DEVNULL,
+                                     timeout=300)
+            if result.returncode == 0 and zip_candidate.is_file() \
+                    and not zip_candidate.is_symlink():
+                zip_path = zip_candidate
                 zip_tool_used = resolved_tool
-            else:
-                zip_path = None  # archiver present but failed -- don't claim a zip that doesn't exist
+            # else: archiver present but failed -- don't claim a zip that
+            # doesn't exist (or that is a symlink to somewhere else).
         except (OSError, subprocess.SubprocessError):
             zip_path = None
 
@@ -222,8 +352,11 @@ def quarantine_file(source: Path, quarantine_root: Path, keep_original: bool = F
         "zip_password": QUARANTINE_ZIP_PASSWORD if zip_path else None,
         "zip_tool_used": zip_tool_used,
     }
-    (quarantine_root / (dest_name + ".json")).write_text(
-        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    # Exclusive, no-follow create: never write the record through a
+    # symlink planted at the sidecar path.
+    _write_new_file(
+        quarantine_root / (dest.name + ".json"),
+        (json.dumps(record, indent=2) + "\n").encode("utf-8"),
     )
     return record
 

@@ -19,6 +19,7 @@ run those for you.
 from __future__ import annotations
 
 import random
+import re
 
 # VirtualBox's IEEE-registered OUI. A spoofed MAC must never start with this.
 VBOX_OUI = "080027"
@@ -52,18 +53,52 @@ def random_non_vbox_mac(rng: random.Random | None = None) -> str:
 
 def build_dmi_commands(vm_name: str, dmi: dict[str, str] | None = None) -> list[list[str]]:
     dmi = dmi if dmi is not None else DEFAULT_DMI
-    return [
-        ["setextradata", vm_name, f"VBoxInternal/Devices/pcbios/0/Config/{key}", value]
-        for key, value in dmi.items()
-    ]
+    if not isinstance(dmi, dict):
+        raise ValueError(f"dmi must be a dict of strings, got {type(dmi).__name__}")
+    commands = []
+    for key, value in dmi.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("dmi keys and values must be strings")
+        commands.append(
+            ["setextradata", vm_name,
+             f"VBoxInternal/Devices/pcbios/0/Config/{key}", value])
+    return commands
 
 
 def build_disk_model_command(vm_name: str, model: str = DEFAULT_DISK_MODEL) -> list[str]:
     return ["setextradata", vm_name, "VBoxInternal/Devices/piix3ide/0/Config/PrimaryMaster/ModelNumber", model]
 
 
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
+
+
+def validate_mac(mac: str) -> str:
+    """Normalize and validate an explicitly supplied MAC address.
+
+    Accepts 12 hex digits, optionally colon/hyphen separated, and returns
+    the canonical 12-uppercase-hex form VBoxManage expects. Rejects
+    anything malformed, the all-zero and broadcast addresses, multicast
+    addresses, and -- the whole point of this module -- any address in
+    VirtualBox's registered 08:00:27 OUI, which would hand the guest the
+    exact fingerprint hardening exists to remove."""
+    if not isinstance(mac, str):
+        raise ValueError(f"MAC address must be a string, got {type(mac).__name__}")
+    normalized = mac.strip().replace(":", "").replace("-", "").upper()
+    if not _MAC_RE.match(normalized):
+        raise ValueError(f"Invalid MAC address: {mac!r} (expected 12 hex digits)")
+    if normalized[:6] == VBOX_OUI:
+        raise ValueError(
+            f"MAC address {mac!r} starts with VirtualBox's OUI 08:00:27; "
+            "refusing to use the fingerprint hardening exists to hide")
+    if normalized in ("000000000000", "FFFFFFFFFFFF"):
+        raise ValueError(f"Invalid MAC address: {mac!r}")
+    if int(normalized[:2], 16) & 0x01:
+        raise ValueError(f"MAC address {mac!r} is multicast; expected unicast")
+    return normalized
+
+
 def build_mac_command(vm_name: str, mac: str | None = None) -> tuple[list[str], str]:
-    chosen = mac or random_non_vbox_mac()
+    chosen = validate_mac(mac) if mac else random_non_vbox_mac()
     return ["modifyvm", vm_name, "--macaddress1", chosen], chosen
 
 
@@ -72,9 +107,19 @@ def build_hardening_plan(
     mac: str | None = None,
     dmi: dict[str, str] | None = None,
     disk_model: str | None = None,
-    paravirtprovider: str = "minimal",
+    paravirtprovider: str = "none",
 ) -> tuple[list[list[str]], str]:
-    """Returns (list of VBoxManage argument lists, the MAC address chosen)."""
+    """Returns (list of VBoxManage argument lists, the MAC address chosen).
+
+    paravirtprovider defaults to "none", not VirtualBox's "minimal":
+    "minimal" deliberately leaves the hypervisor-present CPUID bit and
+    vendor leaf visible for paravirt-aware timesync, which is the single
+    most-checked sandbox-evasion signal (see research notes below)."""
+    if paravirtprovider not in ("none", "minimal", "default", "legacy",
+                                 "hyperv", "kvm"):
+        raise ValueError(
+            f"Unknown paravirtprovider {paravirtprovider!r}; expected one of "
+            "none/minimal/default/legacy/hyperv/kvm")
     plan: list[list[str]] = []
     mac_command, chosen_mac = build_mac_command(vm_name, mac)
     plan.append(mac_command)

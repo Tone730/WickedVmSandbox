@@ -5,10 +5,63 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
 
 > **Read [SECURITY.md](SECURITY.md) before running a sample.** The local controller is for ordinary application testing, not a guarantee that hostile software cannot escape. Known/high-risk malware belongs on separate physical analysis hardware.
 
-**New here?** Run `python3 lab.py setup`, then see [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized tour of every command. Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md).
+**New here?** Run `python3 lab.py setup`, then see [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.1.0 (`lab.py --version`), 45 subcommands.
+
+## Test a file: `check` first, then `run`
+
+This is the headline flow — two commands cover most of what this tool is for:
+
+```powershell
+# 1. Malicious-findings verdict report. No VM, and the file is NEVER executed.
+python lab.py check C:\Downloads\something-sketchy.exe
+
+# 2. Test it for real inside a clean disposable VM, with a verdict bundle.
+python lab.py run C:\Downloads\something-sketchy.exe --os win11
+```
+
+`check` runs static triage plus scanners and writes a report bundle
+(`report.json` / `report.html` / `report.md`) under `reports/`
+(`--out DIR` to choose where). ClamAV runs locally by default if
+`clamscan` is installed (`--no-clamav` to skip); the VirusTotal **hash**
+lookup runs by default when `vt_api_key` is configured (`--no-vt-lookup`
+to skip); MalwareBazaar is opt-in (`--mb-lookup`); `--yara-rules DIR`
+adds a YARA scan. Only the file's SHA-256 ever leaves the machine —
+never the file itself. The verdict is one of `malicious`, `suspicious`,
+`no_findings`, or `unknown` — deliberately never "safe": `no_findings`
+means nothing examined flagged it, not that it's harmless.
+
+`run` does the `check` step first, then clones a clean VM
+(`--name VM`, `--os win11`, `--network PROFILE`), hardens it
+(`--no-harden` to skip), builds a read-only ISO9660/Joliet disc holding
+the sample under its original filename plus a `README.TXT` manifest
+(with its SHA-256), attaches it as the guest DVD drive, and starts the
+VM with a GUI window (`--headless` for no window) while recording a
+packet capture (`--no-capture` to skip). **You** copy the sample from
+the DVD to the guest desktop and test it there — it is never
+auto-executed, and never runs on the host. Press Enter when done, or
+let `--timeout` (default 300 seconds; `0` = wait for Enter only) end
+the session. It then takes a screenshot, stops the VM, summarizes the
+capture, restores the clone's clean snapshot if it has one (otherwise
+stops and keeps the VM; `--keep-vm` / `--destroy` override), and writes
+an evidence bundle with the verdict report under `reports/`. If
+anything fails partway, a partial report saying what failed is still
+written. `run` accepts the same scanner flags as `check`.
+
+Already have a capture? `python lab.py pcap-summary captures\SL-demo.pcap`
+summarizes flows, DNS, HTTP requests, TLS SNI, and the IPs/domains
+touched (`--json` for the full summary) — classic pcap only, not
+pcapng, and no TCP reassembly, so it won't stitch a stream back
+together for you.
+
+`--dry-run` on any command prints the plan and mutates nothing: no
+files written, nothing submitted, no VM changed.
 
 ## What works now
 
+- **(new in 1.1.0)** `check` / `run` / `pcap-summary` — the test-a-file
+  flow above: a no-VM malicious-findings verdict report, a one-command
+  clean-VM test session ending in an evidence bundle, and a
+  Wireshark-free packet-capture summary.
 - Fast linked clones from a clean base-VM snapshot.
 - Offline internal networking by default; explicit NAT or no-network modes.
 - Clipboard, file-transfer clipboard, drag-and-drop, USB, and audio disabled.
@@ -29,9 +82,13 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   store, only its hash and metadata do.
 - **(P1)** Per-run evidence records under a size and count quota, with
   automatic pruning of the oldest runs (`evidence-status`).
-- **(P1)** Read-only one-way ISO/file staging (`stage-iso`) plus
-  attaching a staged file to a VM's optical drive (`attach-iso`) — the
-  host never reads anything back out of the guest through this path.
+- **(P1)** Read-only one-way ISO staging (`stage-iso`) plus attaching
+  the staged ISO to a VM's optical drive (`attach-iso`) — the host
+  never reads anything back out of the guest through this path. As of
+  1.1.0 `stage-iso`/`transfer-in` build a **real ISO9660/Joliet `.iso`**
+  in `staging/` (the sample keeps its original filename inside, plus a
+  `README.TXT` manifest with its SHA-256); previously they copied the
+  raw file, which VirtualBox would reject as a DVD medium.
 - **(new)** `transfer-in` — the one deliberate host-to-VM file path,
   wrapping `stage-iso`+`attach-iso` with a mandatory confirmation (file,
   size, SHA-256, destination VM; `--yes` for scripted use) and an
@@ -46,9 +103,11 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   the manifest `create()` already writes, nothing re-queried from
   VBoxManage. `doctor` now shows a one-line summary of this too.
 - **(new)** `setup` — guided, idempotent first-run wizard: checks for
-  VBoxManage, creates `config.json` from the example if missing, optionally
-  stores a VirusTotal API key, and creates every runtime directory this
-  project uses. Safe to re-run any time; never overwrites an existing config.
+  VBoxManage, creates `config.json` from the example if missing,
+  optionally stores a VirusTotal API key, and creates the runtime
+  directories. Safe to re-run any time; an existing config is left
+  as-is except for the VirusTotal-key flow, which writes `vt_api_key`
+  into it when you provide a key.
 - **(new)** `triage --vt-lookup` / `--mb-lookup` / `--clamav` — three
   opt-in extra scanners / reputation sources layered on top of the
   existing static triage: VirusTotal (hash lookup, needs `vt_api_key`),
@@ -57,7 +116,9 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   `clamscan` CLI (free, offline). All three send only the file's hash
   or scan it locally — never upload it. Any combination works together,
   and each degrades gracefully on failure rather than breaking the whole
-  triage. See SECURITY.md for exactly what leaves the machine and when.
+  triage. (In `check`/`run` the defaults flip: ClamAV on, VT hash lookup
+  on when a key is configured, MalwareBazaar still opt-in.) See
+  SECURITY.md for exactly what leaves the machine and when.
 - **(new)** `mcp-server` — runs this lab as a Model Context Protocol stdio
   server so Claude Desktop, Claude Code, or another MCP client can read
   status, list VMs, check isolation posture, and run static triage
@@ -84,9 +145,12 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   internet-connected one requires `--i-understand-the-risk`, not a single
   easy-to-type flag.
 - **(P3)** Built-in packet capture (`capture-start` / `capture-stop`) using
-  VirtualBox's own NIC trace feature — bounded, after-the-fact pcap you open
-  in Wireshark, with no FakeNet-NG/Suricata install required to get basic
-  visibility into what a guest sent on the wire.
+  VirtualBox's own NIC trace feature — an after-the-fact pcap you open
+  in Wireshark (or summarize with `pcap-summary`), with no
+  FakeNet-NG/Suricata install required to get basic visibility into
+  what a guest sent on the wire. Honestly: capture is **not** size- or
+  time-bounded — the pcap keeps growing until you run `capture-stop`
+  (or the `run` session ends), so don't leave one running and forget it.
 - **(new)** Read-only static triage (`triage`) — file-type sniffing, Shannon
   entropy (flags likely packed/encrypted samples), URL/IP extraction, and an
   optional YARA scan via the `yara` CLI if installed. Never executes, unpacks,
@@ -113,9 +177,9 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
 - **(new)** VirtualBox anti-fingerprinting hardening (`harden`) — spoofs
   the BIOS/DMI strings, disk model, MAC OUI, and paravirt-provider leaf
   that malware commonly checks for before deciding to show its real
-  behavior (MITRE ATT&CK T1497.001). `--paravirt none` additionally hides
-  the CPUID hypervisor-present bit and hypervisor vendor leaf (a
-  VirtualBox-developer-confirmed fix for the most-checked VM detection).
+  behavior (MITRE ATT&CK T1497.001). The default `--paravirt none`
+  additionally hides the CPUID hypervisor-present bit and hypervisor
+  vendor leaf (a VirtualBox-developer-confirmed fix for the most-checked VM detection).
   Host-side only, no Guest Additions changes, and explicitly **not** a
   safety boundary — `harden`/`doctor` print the known gaps this doesn't
   close (ACPI table IDs, CPU feature spoofing, user-activity checks,
@@ -127,8 +191,10 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   samples, so one aggregate entropy number isn't the only signal before
   deciding something's worth a detonation.
 - **(new)** A one-screen dashboard (`status`) and an interactive,
-  categorized menu (`menu`) so you don't have to memorize ~30 subcommands
-  and their flags to use this day to day — both now color-coded (respects
+  categorized menu (`menu`) so you don't have to memorize 45 subcommands
+  and their flags to use this day to day (the menu lists `check`/`run`/
+  `pcap-summary` first and omits only `mcp-server` and `menu` itself)
+  — both now color-coded (respects
   `NO_COLOR` and a `--no-color` flag, degrades to plain text automatically
   when piped or redirected).
 - **(new)** `lab.py dashboard [--out PATH] [--open]` — the same status
@@ -142,7 +208,9 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   file, works offline. Degrades gracefully without VirtualBox (VM state
   just shows "unknown"); the manifest/network/audit data still renders.
 - **(P6, partial)** A `benchmark` command that times snapshot/restore/
-  start/stop/report against a real VM and can fail a run against
+  start/stop/report against a real VM — it power-cycles the VM and
+  restores a snapshot, destroying its live session, so it requires a
+  powered-off VM unless you pass `--yes` — and can fail a run against
   `perf_budgets` in `config.json` — honestly scoped as command-dispatch
   latency, not guest-OS-ready detection (see its own section below).
 - **(new)** The audit log (`audit`) now rotates at 10 MB instead of
@@ -197,7 +265,11 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
   `inetsim_host` in `config.json`. Thin on purpose — no key management, no
   retries, fails fast with a clear error if SSH isn't already
   non-interactive (`BatchMode=yes`) rather than hanging on a password
-  prompt.
+  prompt. Note the host has no route onto the internal network, so SSH
+  to the INetSim VM's intnet address (e.g. `10.60.0.2`) is unreachable
+  as-is — it needs a second, host-only NIC on that VM (never bridged to
+  your real LAN/internet) or guestcontrol/console access; see
+  docs/SIMULATED_INTERNET.md.
 
 ## Where this sits relative to CAPEv2, Cuckoo, and DRAKVUF
 
@@ -241,7 +313,7 @@ everything we need" deserves an actual comparison, not a guess:
 - VirtualBox and `VBoxManage` available on PATH, or configured explicitly.
 - A manually installed base VM named `UbuntuBase` (or your chosen name) with a powered-off snapshot named `clean`.
 
-This Windows host currently has Python and Docker, but **VirtualBox/Vagrant/Packer are not installed**. You do not need Vagrant, Packer, Docker, WSL, Loki, or Grafana for the controller.
+You do not need Vagrant, Packer, Docker, WSL, Loki, or Grafana for the controller — Python 3.10+ and VirtualBox are the whole host-side requirement (`check`/`triage`/`pcap-summary` don't even need VirtualBox).
 
 ## Prepare a base VM once (any OS: Windows 11, Windows 10, or Linux)
 
@@ -271,7 +343,7 @@ OS; what differs is per-OS setup, called out below.
 5. Copy the example configuration and run the doctor command:
 
 ```powershell
-cd C:\Users\Wick\sandbox-lab
+cd path\to\WickedVmSandbox
 Copy-Item config.example.json config.json
 python lab.py doctor
 ```
@@ -294,8 +366,8 @@ If VirtualBox is installed elsewhere, set `vboxmanage` in `config.json` to the f
 
 ```powershell
 python lab.py base-images                       # see what's configured
-python lab.py create --name demo --os win11      # clone the Windows 11 base
-python lab.py create --name demo --os ubuntu     # clone the Ubuntu base
+python lab.py create --name demo --os win11           # clone the Windows 11 base
+python lab.py create --name demo-ubuntu --os ubuntu   # clone the Ubuntu base
 ```
 
 ### Actually sitting down and using it
@@ -304,17 +376,18 @@ python lab.py create --name demo --os ubuntu     # clone the Ubuntu base
 # Convenient for ordinary app testing: bidirectional clipboard + drag-and-drop.
 # Opt-in -- default (--purpose analysis) keeps both locked down, the right
 # call for anything you don't already trust.
-python lab.py create --name demo --os win11 --purpose testing
-python lab.py start SL-demo --gui   # opens the VirtualBox window showing its desktop
+python lab.py create --name demo-testing --os win11 --purpose testing
+python lab.py start SL-demo-testing --gui   # opens the VirtualBox window showing its desktop
 
 # Or drive it headless and connect over RDP from anywhere (works for a
 # Windows OR a Linux guest desktop -- VirtualBox's RDP support doesn't care
 # which OS is inside):
-python lab.py stop SL-demo --hard
-python lab.py vrde SL-demo on                 # binds 127.0.0.1:3389 by default
-python lab.py start SL-demo                   # headless
+python lab.py stop SL-demo-testing --hard
+python lab.py vrde SL-demo-testing on                 # binds 127.0.0.1:3389 by default
+python lab.py start SL-demo-testing                   # headless
 # then, from this machine: mstsc.exe /v:127.0.0.1:3389
-python lab.py vrde SL-demo off --port 3389    # when you're done; must be stopped first
+python lab.py stop SL-demo-testing --hard             # vrde changes need a stopped VM
+python lab.py vrde SL-demo-testing off --port 3389    # when you're done
 ```
 
 `vrde` binds to `127.0.0.1` unless you pass `--address` explicitly — reaching
@@ -328,8 +401,9 @@ one is a real exposure, not just a convenience toggle).
 # One-screen view of what's configured and what's happened recently
 python lab.py status
 
-# Interactive, categorized menu -- browse every command without
-# memorizing flags; press 98 to toggle dry-run mode on/off
+# Interactive, categorized menu -- browse commands without memorizing
+# flags (check/run/pcap-summary first; mcp-server and menu itself aren't
+# listed); press 98 to toggle dry-run mode on/off
 python lab.py menu
 
 # Same status picture as a browser page you can open or share
@@ -386,9 +460,10 @@ python lab.py hash C:\Downloads\something-sketchy.exe --note "from X link"
 # detonating in transit)
 python lab.py quarantine C:\Downloads\something-sketchy.exe --note "from X link"
 
-# Stage it read-only, then attach it to a running VM as a CD drive
+# Stage it as a real read-only ISO (sample keeps its name inside, plus a
+# README.TXT manifest), then attach that .iso to a VM as its DVD drive
 python lab.py stage-iso C:\Downloads\something-sketchy.exe
-python lab.py attach-iso SL-demo staging\something-sketchy.exe
+python lab.py attach-iso SL-demo staging\something-sketchy.iso
 
 # Check the evidence store's size/run count against its quota
 python lab.py evidence-status
@@ -456,20 +531,26 @@ A failed notification prints a warning and does not fail the command.
 python lab.py network-profiles
 
 # Ordinary testing (default) -- internal network only, no internet
-python lab.py create --name demo --network isolated-intnet
+python lab.py create --name demo-intnet --network isolated-intnet
 
 # Fully air-gapped -- no virtual NIC at all
-python lab.py create --name demo --network air-gapped
+python lab.py create --name demo-airgap --network air-gapped
 
 # Deliberately watch real C2 traffic -- requires explicit acknowledgment
-python lab.py create --name demo --network monitored-nat --i-understand-the-risk
+python lab.py create --name demo-nat --network monitored-nat --i-understand-the-risk
 
-# Start/stop a bounded packet capture using VirtualBox's own NIC trace
-python lab.py capture-start SL-demo --dest captures\SL-demo.pcap
-python lab.py capture-stop SL-demo
+# Start/stop a packet capture using VirtualBox's own NIC trace.
+# NOT size/time bounded: the pcap grows until capture-stop runs.
+python lab.py capture-start SL-demo-intnet --dest captures\SL-demo-intnet.pcap
+python lab.py capture-stop SL-demo-intnet
+
+# Summarize it without Wireshark (classic pcap only, not pcapng;
+# flows/DNS/HTTP/TLS-SNI, no TCP reassembly)
+python lab.py pcap-summary captures\SL-demo-intnet.pcap
 ```
 
-Open the resulting `.pcap` in Wireshark/tshark once capture has stopped.
+Open the resulting `.pcap` in Wireshark/tshark once capture has stopped,
+or read the `pcap-summary` output.
 This is not live inspection or a firewall — it only gives you an
 after-the-fact record of what a guest sent, which is why `monitored-nat`
 is flagged high-risk regardless of whether capture is running.
@@ -484,13 +565,15 @@ python lab.py harden SL-demo
 
 Spoofs the BIOS/DMI vendor strings, disk model number, and MAC address OUI
 that malware commonly checks for (MITRE ATT&CK T1497.001) before deciding
-whether to show its real behavior. Add `--paravirt none` to also hide the
-CPUID hypervisor-present bit and hypervisor vendor leaf -- a VirtualBox
+whether to show its real behavior. The default `--paravirt none` also hides
+the CPUID hypervisor-present bit and hypervisor vendor leaf -- a VirtualBox
 developer confirmed this is the supported fix for that specific, widely-used
-check, at the cost of a paravirt timesync optimization:
+check, at the cost of a paravirt timesync optimization. Pass
+`--paravirt minimal` only if you specifically want that optimization back
+(and the hypervisor leaf visible again):
 
 ```powershell
-python lab.py harden SL-demo --paravirt none
+python lab.py harden SL-demo --paravirt minimal   # opt out of the default
 ```
 
 This is a **visibility improvement, not a containment boundary** — a sample
@@ -544,6 +627,9 @@ python lab.py benchmark SL-demo --json   # full JSON, also written to runs\bench
 ```
 
 Times `snapshot`/`restore`/`start`/`stop`/`report` against an existing VM.
+**Warning:** benchmarking power-cycles the VM and restores a snapshot,
+destroying its live session — so the VM must be powered off first, or you
+pass `--yes` to acknowledge benchmarking a running VM anyway.
 **This measures VBoxManage command-dispatch latency, not guest-OS
 boot-complete time** — this tool has no guest-side agent to detect when
 Windows has actually finished booting, so `start_dispatch` is "how long
@@ -568,8 +654,21 @@ rules directory, it also runs a YARA scan. None of this executes, unpacks,
 or interprets the file as its claimed format — it's a cheap filter for
 whether a sample is worth a detonation, not a verdict.
 
-On Windows you can use the equivalent `lab.ps1` wrapper instead, e.g.
-`.\lab.ps1 create -Name demo` or `.\lab.ps1 canary`.
+On Windows you can use the equivalent `lab.ps1` wrapper instead. It
+forwards arguments to `lab.py` as-is, so use lab.py's own flag spelling
+(double-dash, lowercase — not PowerShell-style `-Name`):
+
+```powershell
+.\lab.ps1 create demo                 # or: .\lab.ps1 create --name demo
+.\lab.ps1 check .\suspicious.exe      # verdict report, no VM
+.\lab.ps1 run .\suspicious.exe        # test it in a clean VM + bundle
+.\lab.ps1 pcap-summary .\captures\SL-demo.pcap
+.\lab.ps1 --help                      # lab.py help (also --version)
+.\lab.ps1 canary
+```
+
+`lab.ps1` preserves `lab.py`'s exact exit code, so scripts and CI see
+the real success/failure status.
 
 A supplied short name gets the `SL-` prefix automatically. For an offline VM with no virtual NIC at all, add `--network none` during creation. Use `--network nat` only after reviewing the egress risks in `SECURITY.md`.
 

@@ -20,6 +20,7 @@ load-bearing). SVG icons are inlined; nothing is fetched from the network.
 from __future__ import annotations
 
 import html
+import math
 from typing import Any
 
 # --- Design tokens -----------------------------------------------------------
@@ -439,6 +440,48 @@ def _e(value: Any) -> str:
     return html.escape(str(value)) if value is not None else ""
 
 
+def _as_list(value: Any) -> list:
+    """None -> []; a bare string is one item, not an iterable of
+    characters; other non-list/tuple values -> []."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _as_dict_list(value: Any) -> list[dict[str, Any]]:
+    return [item for item in _as_list(value) if isinstance(item, dict)]
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    """Best-effort finite number: bools, non-numeric strings, NaN and
+    infinities all degrade to the default instead of crashing format
+    specs or producing a nonsense percentage."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _pct(used: Any, quota: Any) -> int:
+    """Percentage of quota used, always clamped to 0-100 (negative or
+    over-quota inputs included)."""
+    quota_num = _num(quota)
+    if quota_num <= 0:
+        return 0
+    return max(0, min(100, int(100 * _num(used) / quota_num)))
+
+
 def _icon(name: str) -> str:
     return _ICONS.get(name, "")
 
@@ -448,20 +491,23 @@ def _pill(text: str, kind: str, with_dot: bool = False) -> str:
     return f'<span class="pill pill-{kind}">{dot}{_e(text)}</span>'
 
 
-def _vm_state_pill(state: str) -> str:
+def _vm_state_pill(state: Any) -> str:
+    state_str = state if isinstance(state, str) else str(state)
     kind = {
         "running": "ok", "paused": "warn", "stuck": "bad",
         "poweroff": "muted", "saved": "muted", "aborted": "bad",
-    }.get(state, "muted")
-    return _pill(state, kind, with_dot=(state == "running"))
+    }.get(state_str, "muted")
+    return _pill(state_str, kind, with_dot=(state_str == "running"))
 
 
-def _risk_pill(risk: str) -> str:
-    kind = {"none": "muted", "low": "ok", "high": "bad"}.get(risk, "muted")
-    return _pill(risk, kind)
+def _risk_pill(risk: Any) -> str:
+    risk_str = risk if isinstance(risk, str) else ("" if risk is None else str(risk))
+    kind = {"none": "muted", "low": "ok", "high": "bad"}.get(risk_str, "muted")
+    return _pill(risk_str, kind)
 
 
 def _bar_class(pct: int) -> str:
+    pct = max(0, min(100, pct))
     if pct >= 90:
         return "bad"
     if pct >= 75:
@@ -470,14 +516,13 @@ def _bar_class(pct: int) -> str:
 
 
 def _render_kpis(data: dict[str, Any]) -> str:
-    vms = data.get("vms") or []
+    vms = _as_dict_list(data.get("vms"))
     running = sum(1 for vm in vms if vm.get("state") == "running")
     flagged = sum(1 for vm in vms if vm.get("isolation_concerns"))
-    runs_quota = data.get("evidence_runs_quota") or 0
-    mb_quota = data.get("evidence_mb_quota") or 0
-    runs_pct = int(100 * data.get("evidence_runs", 0) / runs_quota) if runs_quota else 0
-    runs_pct = min(100, runs_pct)
-    mb = data.get("evidence_mb", 0.0)
+    runs_quota = _num(data.get("evidence_runs_quota"))
+    mb_quota = _num(data.get("evidence_mb_quota"))
+    runs_pct = _pct(data.get("evidence_runs", 0), runs_quota)
+    mb = _num(data.get("evidence_mb"))
     flagged_kind = "bad" if flagged else "ok"
     running_kind = "ok" if running else "accent"
     evidence_kind = "bad" if runs_pct >= 90 else "warn" if runs_pct >= 75 else "accent"
@@ -501,24 +546,25 @@ def _render_kpis(data: dict[str, Any]) -> str:
       <div class="kpi {evidence_kind}">
         <span class="label">Evidence used</span>
         <span class="value">{runs_pct}%</span>
-        <span class="sub">{mb:.1f} / {mb_quota:.0f} MB &middot; {data.get("evidence_runs", 0)} / {runs_quota} runs</span>
+        <span class="sub">{mb:.1f} / {mb_quota:.0f} MB &middot; {_e(data.get("evidence_runs", 0))} / {runs_quota:.0f} runs</span>
       </div>
     </div>"""
 
 
 def _render_vm_cards(vms: list[dict[str, Any]]) -> str:
+    vms = _as_dict_list(vms)
     if not vms:
         return '<div class="empty">No lab VMs yet &mdash; run <code>lab.py create &lt;name&gt;</code> to make one.</div>'
     cards = []
-    for vm in vms:
+    for vm in _as_dict_list(vms):
         state = vm.get("state", "unknown")
-        channels = vm.get("data_channels") or {}
+        channels = _as_dict(vm.get("data_channels"))
         clip = "on" if channels.get("clipboard") else "off"
         dnd = "on" if channels.get("drag_and_drop") else "off"
         shared = "on" if channels.get("shared_folders") else "off"
         usb = "on" if channels.get("usb") else "off"
         concerns_html = ""
-        concerns = vm.get("isolation_concerns") or []
+        concerns = _as_list(vm.get("isolation_concerns"))
         if concerns:
             lines = "".join(f'<span class="concern">{_e(c)}</span>' for c in concerns)
             concerns_html = f'<div class="concerns">{lines}</div>'
@@ -530,7 +576,7 @@ def _render_vm_cards(vms: list[dict[str, Any]]) -> str:
           <div class="row"><span>network</span><b>{_e(vm.get('network_profile') or vm.get('network', '?'))}</b></div>
           <div class="row"><span>clipboard / dnd</span><b>{clip} / {dnd}</b></div>
           <div class="row"><span>shared / usb</span><b>{shared} / {usb}</b></div>
-          <div class="row"><span>created</span><b>{_e((vm.get('created_utc') or '?')[:19])}</b></div>
+          <div class="row"><span>created</span><b>{_e(str(vm.get('created_utc') or '?')[:19])}</b></div>
           {concerns_html}
         </div>""")
     return f'<div class="grid">{"".join(cards)}</div>'
@@ -538,10 +584,10 @@ def _render_vm_cards(vms: list[dict[str, Any]]) -> str:
 
 def _render_network_profiles(profiles: list[dict[str, Any]]) -> str:
     rows = "".join(
-        f"<tr><td>{_e(p['name'])}</td><td>{_risk_pill(p['risk'])}</td>"
+        f"<tr><td>{_e(p.get('name'))}</td><td>{_risk_pill(p.get('risk'))}</td>"
         f"<td>{_pill('capture required', 'warn') if p.get('requires_capture') else ''}</td>"
         f"<td class=\"prose\">{_e(p.get('description', ''))}</td></tr>"
-        for p in profiles
+        for p in _as_dict_list(profiles)
     ) or '<tr><td colspan="4" class="empty" style="border:none">none configured</td></tr>'
     return f"""<table>
       <thead><tr><th>Profile</th><th>Risk</th><th></th><th>Notes</th></tr></thead>
@@ -550,6 +596,7 @@ def _render_network_profiles(profiles: list[dict[str, Any]]) -> str:
 
 
 def _render_timeline(entries: list[dict[str, Any]]) -> str:
+    entries = _as_dict_list(entries)
     if not entries:
         return '<div class="empty">No activity recorded yet.</div>'
     items = "".join(
@@ -577,6 +624,8 @@ def render_dashboard(data: dict[str, Any]) -> str:
       "recent_activity": [ {utc, action}, ... ],
     }
     """
+    if not isinstance(data, dict):
+        data = {}
     vbox = _pill("found", "ok") if data.get("vboxmanage_found") else _pill("not found", "bad")
     vbox_detail = _e(data.get("vboxmanage_path")) if data.get("vboxmanage_found") else "see <code>lab.py doctor</code>"
 
@@ -587,12 +636,12 @@ def render_dashboard(data: dict[str, Any]) -> str:
     clam_p = _scanner_pill(data.get("clamav_found", False))
     vt_p = _pill("configured", "ok") if data.get("vt_configured") else _pill("not configured", "muted")
 
-    evidence_runs = data.get("evidence_runs", 0)
-    evidence_quota = data.get("evidence_runs_quota", 0) or 1
-    runs_pct = min(100, int(100 * evidence_runs / evidence_quota)) if evidence_quota else 0
-    evidence_mb = data.get("evidence_mb", 0.0)
-    evidence_mb_quota = data.get("evidence_mb_quota", 0.0) or 1.0
-    mb_pct = min(100, int(100 * evidence_mb / evidence_mb_quota)) if evidence_mb_quota else 0
+    evidence_runs = _num(data.get("evidence_runs"))
+    evidence_quota = _num(data.get("evidence_runs_quota"))
+    runs_pct = _pct(evidence_runs, evidence_quota)
+    evidence_mb = _num(data.get("evidence_mb"))
+    evidence_mb_quota = _num(data.get("evidence_mb_quota"))
+    mb_pct = _pct(evidence_mb, evidence_mb_quota)
 
     overview = f"""
     <div class="panel">
@@ -607,7 +656,7 @@ def render_dashboard(data: dict[str, Any]) -> str:
       <div class="bar-group">
         <div class="bar-label">
           <span>Evidence runs</span>
-          <span><span class="pct">{runs_pct}%</span> &nbsp; {evidence_runs} / {evidence_quota}</span>
+          <span><span class="pct">{runs_pct}%</span> &nbsp; {evidence_runs:.0f} / {evidence_quota:.0f}</span>
         </div>
         <div class="bar-track"><div class="bar-fill {_bar_class(runs_pct)}" style="width:{runs_pct}%"></div></div>
       </div>
@@ -654,18 +703,18 @@ def render_dashboard(data: dict[str, Any]) -> str:
   </section>
 
   <section>
-    <h2>{_icon("server")} Lab VMs <span class="count">({len(data.get('vms', []))})</span></h2>
-    {_render_vm_cards(data.get('vms', []))}
+    <h2>{_icon("server")} Lab VMs <span class="count">({len(_as_dict_list(data.get('vms')))})</span></h2>
+    {_render_vm_cards(data.get('vms'))}
   </section>
 
   <section>
     <h2>{_icon("network")} Network profiles</h2>
-    {_render_network_profiles(data.get('network_profiles', []))}
+    {_render_network_profiles(data.get('network_profiles'))}
   </section>
 
   <section>
     <h2>{_icon("activity")} Recent activity</h2>
-    {_render_timeline(data.get('recent_activity', []))}
+    {_render_timeline(data.get('recent_activity'))}
   </section>
 
   <footer>

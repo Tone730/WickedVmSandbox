@@ -40,6 +40,10 @@
 #   .\lab.ps1 audit --limit 20
 #   .\lab.ps1 Raw --no-color status     # disable ANSI colors (also respects NO_COLOR env var)
 #   .\lab.ps1 Raw list                 # pass any lab.py subcommand through verbatim
+#   .\lab.ps1 check .\suspicious.exe   # malicious-findings verdict report, no VM
+#   .\lab.ps1 run .\suspicious.exe     # test it in a clean VM + evidence bundle
+#   .\lab.ps1 pcap-summary .\captures\SL-demo.pcap
+#   .\lab.ps1 --help                   # lab.py help (also --version)
 
 param(
     [Parameter(Position = 0, Mandatory = $true)]
@@ -55,11 +59,22 @@ $Lab = Join-Path $ScriptDir "lab.py"
 
 function Invoke-Lab {
     param([string[]]$LabArgs)
-    python $Lab @LabArgs
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "lab.py exited with code $LASTEXITCODE"
-        exit $LASTEXITCODE
+    # Preserve lab.py's exact exit code (e.g. 2 from doctor/benchmark/panic):
+    # Write-Error under $ErrorActionPreference="Stop" would terminate the
+    # script with code 1 before `exit $LASTEXITCODE` could run.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        python $Lab @LabArgs
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
     }
+    if ($code -ne 0) {
+        [Console]::Error.WriteLine("lab.py exited with code $code")
+        exit $code
+    }
+    exit 0
 }
 
 switch ($Command) {
@@ -105,10 +120,16 @@ switch ($Command) {
     "dashboard"       { Invoke-Lab (@("dashboard") + $Rest) }
     "menu"            { Invoke-Lab (@("menu") + $Rest) }
     "audit"           { Invoke-Lab (@("audit") + $Rest) }
+    "run"             { Invoke-Lab (@("run") + $Rest) }
+    "check"           { Invoke-Lab (@("check") + $Rest) }
+    "pcap-summary"    { Invoke-Lab (@("pcap-summary") + $Rest) }
+    "--help"          { Invoke-Lab (@("--help") + $Rest) }
+    "-h"              { Invoke-Lab (@("--help") + $Rest) }
+    "--version"       { Invoke-Lab (@("--version") + $Rest) }
     "raw"             { Invoke-Lab $Rest }
     default {
         Write-Host "Unknown command: $Command"
-        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, setup, mcp-server, status, dashboard, menu, audit, raw"
+        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, setup, mcp-server, status, dashboard, menu, audit, run, check, pcap-summary, --help, --version, raw"
         exit 1
     }
 }

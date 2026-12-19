@@ -71,6 +71,15 @@ def shannon_entropy(data: bytes) -> float:
 
 
 def extract_indicators(data: bytes, limit: int = 20) -> dict[str, list[str]]:
+    """Extract up to *limit* URLs and IPs. A negative or non-integer
+    limit raises ValueError (a negative slice would silently mean
+    "all but the last N", which is never what a caller intends);
+    limit=0 returns no indicators."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"limit must be a non-negative integer, got {limit!r}")
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"data must be bytes, got {type(data).__name__}")
+    data = bytes(data)
     urls = sorted({m.decode("latin1") for m in URL_RE.findall(data)})[:limit]
     ips = sorted({m.decode("latin1") for m in IPV4_RE.findall(data)})[:limit]
     return {"urls": urls, "ips": ips}
@@ -207,23 +216,47 @@ def resolve_yara() -> str | None:
 
 
 def run_yara(yara_binary: str, rules_dir: Path, file_path: Path, timeout_s: int = 30) -> dict:
-    if not rules_dir.is_dir():
+    """Run YARA over a file. Never raises for scanner problems. Both
+    paths are passed resolved/absolute so a dash-prefixed name can never
+    be parsed as a yara option, stdin is closed, and surfaced output is
+    bounded."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
+            or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return {"available": True, "error": f"invalid timeout: {timeout_s!r}"}
+    if not isinstance(yara_binary, str) or not yara_binary:
+        return {"available": False, "reason": "no yara binary given"}
+    try:
+        rules_resolved = Path(rules_dir).resolve()
+        file_resolved = Path(file_path).resolve()
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        return {"available": True, "error": f"invalid path: {exc}"}
+    if not rules_resolved.is_dir():
         return {"available": False, "reason": f"No such rules directory: {rules_dir}"}
     try:
         result = subprocess.run(
-            [yara_binary, "-r", str(rules_dir), str(file_path)],
-            capture_output=True, text=True, timeout=timeout_s, shell=False, check=False,
+            [yara_binary, "-r", str(rules_resolved), str(file_resolved)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout_s, shell=False, check=False,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         return {"available": True, "error": "yara scan timed out"}
-    except OSError as exc:
-        return {"available": True, "error": str(exc)}
-    matches = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
-    return {"available": True, "matches": matches, "returncode": result.returncode}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"available": True, "error": str(exc)[:2000]}
+    stdout = result.stdout or ""
+    matches = [line.split()[0][:500] for line in stdout.splitlines()
+               if line.strip()][:1000]
+    outcome = {"available": True, "matches": matches,
+               "returncode": result.returncode}
+    stderr = (result.stderr or "").strip()
+    if stderr:
+        outcome["stderr"] = stderr[:2000]
+    return outcome
 
 
 def triage_file(file_path: Path, yara_rules_dir: Path | None = None) -> dict:
     """Read-only static triage. Raises TriageError if the file can't be read."""
+    file_path = Path(file_path)
     if not file_path.is_file():
         raise TriageError(f"No such file: {file_path}")
     try:

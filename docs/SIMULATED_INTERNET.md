@@ -86,34 +86,65 @@ sudo systemctl enable --now inetsim   # background, always-on
 
 ### 3a. Or control it remotely with `lab.py inetsim` (optional)
 
-If you'd rather not shell into the INetSim VM by hand every time, set up
-SSH key-based auth from the controller to it (`ssh-copy-id` or equivalent —
-this project doesn't manage keys for you), add its address to
-`config.json`, and `lab.py inetsim` drives the same systemd unit over SSH:
+**Read this first — the obvious setup does not work.** The INetSim VM's
+internal-network address (`10.60.0.2` in this walkthrough) is only
+reachable from other VMs on that same internal network. The host has
+**no route onto an `intnet`** — that's the point of it — so SSH from
+the host to `10.60.0.2` will simply time out. For `lab.py inetsim` to
+reach the VM, one of these has to be true:
+
+- **Second NIC, host-only (the practical option):** add a second
+  network adapter to the INetSim VM only, attached to a VirtualBox
+  **host-only** network, and give it a static IP on that network. SSH
+  then goes to that host-only address, while INetSim keeps serving
+  DNS/fake services on `10.60.0.2` to the victim. ⚠️ That second NIC
+  must be host-only **only** — never bridged to your real LAN and
+  never NAT/internet-facing. A bridged or NAT adapter on the
+  fake-internet VM would give anything that compromises it (or
+  misroutes through it) a path to your real network, undoing the
+  isolation this whole setup exists for. Victim VMs never get this
+  second NIC.
+- **No SSH at all:** drive the VM from its VirtualBox console, or via
+  `VBoxManage guestcontrol` if Guest Additions are installed in the
+  INetSim VM (acceptable there — it's your service VM, not a victim).
+  `lab.py inetsim` itself only speaks SSH, so with this option you run
+  the `systemctl` commands by hand.
+
+With the host-only NIC in place, set up SSH key-based auth from the
+controller to that address (`ssh-copy-id` or equivalent — this project
+doesn't manage keys for you), add the **host-only** address (not
+`10.60.0.2`) to `config.json`, and `lab.py inetsim` drives the same
+systemd unit over SSH:
 
 ```json
 {
-  "inetsim_host": "10.60.0.2",
+  "inetsim_host": "<the INetSim VM's host-only IP>",
   "inetsim_ssh_user": "root",
   "inetsim_ssh_key": null
 }
 ```
 
 ```powershell
-python lab.py inetsim start           # systemctl start inetsim, over SSH
+python lab.py inetsim start           # sudo systemctl start inetsim, over SSH
 python lab.py inetsim status          # systemctl is-active inetsim
 python lab.py inetsim stop
 # or override config.json per-call:
-python lab.py inetsim start --host 10.60.0.2 --user analyst --key C:\keys\inetsim_id_ed25519
+python lab.py inetsim start --host <host-only-ip> --user analyst --key C:\keys\inetsim_id_ed25519
 ```
 
-This is deliberately thin — a direct `ssh ... systemctl <action> inetsim`
-and nothing more (`BatchMode=yes`, so it fails fast with a clear error
-instead of hanging on a password prompt if key auth isn't already set up).
-It doesn't install SSH, generate keys, or manage `known_hosts` for you; it
-also doesn't replace the agent-based control CAPEv2 has for its own
-guests — this is specifically for the one auxiliary service VM this
-project's setup script provisions, not a general remote-exec framework.
+This is deliberately thin — a direct `ssh ... sudo systemctl <action>
+inetsim` and nothing more (`BatchMode=yes`, so it fails fast with a
+clear error instead of hanging on a password prompt if key auth isn't
+already set up). One consequence: because SSH is non-interactive,
+`sudo` inside the VM must not prompt either — the SSH user needs
+**passwordless sudo for those `systemctl` commands** (a narrow
+`sudoers` rule for `systemctl start/stop inetsim`, or log in as root),
+or `start`/`stop` will hang/fail on a password prompt nobody can
+answer. It doesn't install SSH, generate keys, or manage `known_hosts`
+for you; it also doesn't replace the agent-based control CAPEv2 has
+for its own guests — this is specifically for the one auxiliary
+service VM this project's setup script provisions, not a general
+remote-exec framework.
 
 Verified locally: `inetsim --config /etc/inetsim/inetsim.conf` parses the
 generated config successfully and brings its DNS listener up bound to the
@@ -146,10 +177,15 @@ nslookup anything-at-all.example.com    # should resolve to 10.60.0.2
 curl http://anything-at-all.example.com # should get INetSim's fake HTML back
 ```
 
-Once that works, take the victim's `clean` snapshot (`lab.py snapshot`) so
-every future `lab.py create`/`restore` for this victim starts already
-pointed at the fake internet — you don't want to redo the DNS change by
-hand each run.
+Once that works, you can snapshot this victim (`lab.py snapshot`) so
+`restore` on **this clone** returns it to the DNS-configured state.
+But be clear about what that does *not* do: snapshotting a victim clone
+does not make future `lab.py create` runs inherit the DNS setting —
+`create` clones the **base VM's** snapshot, not this clone. To have
+every new victim start already pointed at the fake internet, configure
+the DNS server in the base image itself (boot the base VM, set DNS to
+`10.60.0.2`, shut down, retake its `clean` snapshot), or redo the DNS
+change per clone.
 
 ### What this doesn't cover
 

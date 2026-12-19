@@ -15,9 +15,17 @@ from cape_client import CapeConfig, CapeError, SubmissionOptions, get_report, ge
 class FakeResponse:
     def __init__(self, payload: bytes):
         self._payload = payload
+        self._offset = 0
 
-    def read(self) -> bytes:
-        return self._payload
+    def read(self, size=-1) -> bytes:
+        # Stateful like a real response: bounded readers loop until b"".
+        if size is None or size < 0:
+            chunk = self._payload[self._offset:]
+            self._offset = len(self._payload)
+            return chunk
+        chunk = self._payload[self._offset:self._offset + size]
+        self._offset += len(chunk)
+        return chunk
 
     def __enter__(self):
         return self
@@ -53,7 +61,7 @@ class ApiKeyTests(unittest.TestCase):
 class SubmitSampleTests(unittest.TestCase):
     def test_missing_file_raises_without_network_call(self):
         config = CapeConfig(base_url="https://cape.example.com")
-        with patch("cape_client.urllib.request.urlopen") as mock_open:
+        with patch("cape_client._open_no_redirect") as mock_open:
             with self.assertRaises(CapeError):
                 submit_sample(config, Path("/no/such/file"))
             mock_open.assert_not_called()
@@ -64,7 +72,7 @@ class SubmitSampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "sample.bin"
             sample.write_bytes(b"not actually malware, just test bytes")
-            with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)) as mock_open:
+            with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)) as mock_open:
                 record = submit_sample(config, sample, note="test")
             self.assertEqual(record["task_id"], 42)
             self.assertEqual(record["original_name"], "sample.bin")
@@ -81,7 +89,7 @@ class SubmitSampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "sample.bin"
             sample.write_bytes(b"x")
-            with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)):
+            with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)):
                 with self.assertRaises(CapeError):
                     submit_sample(config, sample)
 
@@ -94,7 +102,7 @@ class SubmitSampleTests(unittest.TestCase):
             def boom(*args, **kwargs):
                 raise urllib.error.HTTPError("https://cape.example.com", 500, "boom", {}, None)
 
-            with patch("cape_client.urllib.request.urlopen", side_effect=boom):
+            with patch("cape_client._open_no_redirect", side_effect=boom):
                 with self.assertRaises(CapeError):
                     submit_sample(config, sample)
 
@@ -108,7 +116,7 @@ class SubmitUrlTests(unittest.TestCase):
     def test_submits_and_parses_task_id(self):
         config = CapeConfig(base_url="https://cape.example.com")
         payload = json.dumps({"data": {"task_ids": [7]}}).encode()
-        with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)) as mock_open:
+        with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)) as mock_open:
             record = submit_url(config, "http://bad.example/payload", note="from a link")
             self.assertEqual(record["task_id"], 7)
             self.assertEqual(record["url"], "http://bad.example/payload")
@@ -121,7 +129,7 @@ class SubmitUrlTests(unittest.TestCase):
     def test_missing_task_id_raises(self):
         config = CapeConfig(base_url="https://cape.example.com")
         payload = json.dumps({"data": {}}).encode()
-        with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)):
+        with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)):
             with self.assertRaises(CapeError):
                 submit_url(config, "https://bad.example/payload")
 
@@ -154,7 +162,7 @@ class SubmissionOptionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sample = Path(tmp) / "sample.bin"
             sample.write_bytes(b"x")
-            with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)) as mock_open:
+            with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)) as mock_open:
                 record = submit_sample(config, sample, submission=SubmissionOptions(package="exe", priority=3))
             self.assertEqual(record["package"], "exe")
             self.assertEqual(record["priority"], "3")
@@ -165,7 +173,7 @@ class SubmissionOptionsTests(unittest.TestCase):
     def test_submit_url_forwards_options(self):
         config = CapeConfig(base_url="https://cape.example.com")
         payload = json.dumps({"data": {"task_ids": [11]}}).encode()
-        with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)) as mock_open:
+        with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)) as mock_open:
             record = submit_url(config, "http://bad.example/x",
                                  submission=SubmissionOptions(machine="win10-1", timeout=60))
         self.assertEqual(record["machine"], "win10-1")
@@ -178,7 +186,7 @@ class GetStatusTests(unittest.TestCase):
     def test_parses_nested_status(self):
         config = CapeConfig(base_url="https://cape.example.com")
         payload = json.dumps({"data": {"task": {"status": "reported"}}}).encode()
-        with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(payload)) as mock_open:
+        with patch("cape_client._open_no_redirect", return_value=FakeResponse(payload)) as mock_open:
             result = get_status(config, 42)
             self.assertEqual(result["status"], "reported")
             request_obj = mock_open.call_args[0][0]
@@ -192,7 +200,7 @@ class GetReportTests(unittest.TestCase):
         report_bytes = json.dumps({"info": {"id": 42}, "signatures": []}).encode()
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "reports" / "cape-42.json"
-            with patch("cape_client.urllib.request.urlopen", return_value=FakeResponse(report_bytes)) as mock_open:
+            with patch("cape_client._open_no_redirect", return_value=FakeResponse(report_bytes)) as mock_open:
                 result = get_report(config, 42, dest)
             self.assertEqual(result, dest)
             self.assertEqual(dest.read_bytes(), report_bytes)

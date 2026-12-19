@@ -53,9 +53,10 @@
       LAN route), `monitored-nat` (real internet, flagged high-risk).
 - [x] `monitored-nat` requires an explicit `--i-understand-the-risk` flag on
       `create` — picking real internet access can't happen by accident.
-- [x] Bounded PCAP capture via VirtualBox's own NIC trace feature
+- [x] PCAP capture via VirtualBox's own NIC trace feature
       (`lab.py capture-start` / `capture-stop`) — no separate install needed
-      for basic after-the-fact visibility.
+      for basic after-the-fact visibility. (Correction, 1.1.0: capture is
+      not size/time bounded — the pcap grows until `capture-stop`.)
 - Test coverage: 6 new unit tests in `tests/test_network_profiles.py` plus
   6 in `tests/test_lab.py::NetworkProfileEnforcementTests` (profile
   resolution, legacy-alias compatibility, risk classification, and that
@@ -111,7 +112,8 @@ Running total: **83 unit tests passing** across the project.
 ## P7 — usability pass and research-informed hardening (done)
 
 Prompted by an explicit ask to compare against CAPEv2/Cuckoo/DRAKVUF and
-close any real gaps, plus make a now ~30-command tool approachable:
+close any real gaps, plus make a now ~30-command tool approachable
+(45 subcommands as of 1.1.0):
 
 - [x] CAPE URL submission (`cape_client.submit_url`, `lab.py
       cape-submit-url`) — URL analysis is a baseline feature across nearly
@@ -128,7 +130,9 @@ close any real gaps, plus make a now ~30-command tool approachable:
       configuration, evidence quota usage, local CAPE task count, recent
       audit activity) so you don't have to run five commands to see where
       things stand.
-- [x] `lab.py menu` — interactive, categorized menu over every subcommand,
+- [x] `lab.py menu` — interactive, categorized menu over the subcommands
+      (as of 1.1.0 it lists `check`/`run`/`pcap-summary` first and omits
+      only `mcp-server` and `menu` itself),
       with a dry-run toggle, that delegates to the same `main()` dispatch
       as the CLI so it can't drift out of sync with real behavior.
 - [x] Grouped `--help` epilog pointing to `status`/`menu` and summarizing
@@ -556,8 +560,9 @@ mailing list of what actually suppresses the CPUID hypervisor-present bit.
     (EAX=1, ECX bit 31) and the hypervisor vendor leaf (EAX=0x40000000) —
     per a VirtualBox developer, this is the supported, one-line fix for
     the single most-cited VM-detection check in the research, at the cost
-    of a paravirt timesync optimization. Default stays `minimal` for
-    backward compatibility.
+    of a paravirt timesync optimization. Default stayed `minimal` for
+    backward compatibility at the time; as of 1.1.0 the default is
+    `none` (`--paravirt minimal` opts out).
   - **Deliberately not done**, and said so out loud (`harden`/`doctor`
     print `describe_hardening_gaps()`): raw CPUID feature/family/model
     spoofing beyond the vendor ID (community guides exist, but they touch
