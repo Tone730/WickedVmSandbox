@@ -20,12 +20,45 @@
   "mb_auth_key": null,
   "stale_vm_days": 14,
   "base_images": {
-    "ubuntu": { "base_vm": "UbuntuBase", "base_snapshot": "clean" },
-    "win10": { "base_vm": "Win10Base", "base_snapshot": "clean" },
-    "win11": { "base_vm": "Win11Base", "base_snapshot": "clean" }
+    "ubuntu": {
+      "base_vm": "UbuntuBase",
+      "base_snapshot": "clean"
+    },
+    "win10": {
+      "base_vm": "Win10Base",
+      "base_snapshot": "clean"
+    },
+    "win11": {
+      "base_vm": "Win11Base",
+      "base_snapshot": "clean"
+    }
   },
   "inetsim_host": null,
   "inetsim_ssh_user": "root",
-  "inetsim_ssh_key": null
+  "inetsim_ssh_key": null,
+  "pc_vm_prefix": "PC-",
+  "tripwire": {
+    "enabled": true,
+    "malicious_verdict_action": "block",
+    "max_domains": 50,
+    "max_external_ips": 50,
+    "network_threshold_level": 2,
+    "dga_min_count": 5,
+    "dga_level": 2,
+    "isolated_egress_level": 3,
+    "capture_growth_mb_per_min": 100.0,
+    "capture_growth_level": 2,
+    "state_change_level": 2,
+    "timeout_level": 1,
+    "poll_interval_s": 5
+  },
+  "detection_rules": [
+    {
+      "id": "example_custom_rule",
+      "pattern": "replace-me-with-a-string-to-flag",
+      "severity": "medium",
+      "score": 20,
+      "title": "Example custom detection rule (edit or remove)"
+    }
+  ]
 }
-

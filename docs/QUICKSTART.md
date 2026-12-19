@@ -1,6 +1,6 @@
 # Quickstart
 
-The condensed version. For the full picture, see README.md; for exact
+The condensed version. Beginners: start with [USER_GUIDE.md](USER_GUIDE.md). For the full picture, see README.md; for exact
 VBoxManage flags and config fields, the module docstrings are the source of
 truth.
 
@@ -87,7 +87,7 @@ python3 lab.py menu
 ```
 
 An interactive, categorized menu -- `check`/`run`/`pcap-summary` first,
-and only `mcp-server` and `menu` itself aren't listed (45 subcommands
+and only `mcp-server` and `menu` itself aren't listed (55 subcommands
 total). The fastest way to find what you need without memorizing flags.
 Or jump straight to:
 
@@ -134,3 +134,21 @@ to create, destroy, or start a VM itself.
 `lab.py doctor` is the first thing to run. After that, `lab.py status` for a
 one-screen live view, or `lab.py audit --limit 50` to see exactly what ran
 and when.
+
+
+## Protection, tripwire, PC mode (1.2.0)
+
+```sh
+python3 lab.py layers SL-demo        # grade isolation layers (exit 2 on FAIL)
+python3 lab.py tripwire SL-demo --level 2      # disconnect + pause
+python3 lab.py tripwire SL-demo --level 3 --yes  # destroy lab VM, keep evidence
+python3 lab.py tools                 # scanner availability + install hints
+python3 lab.py history --verdict malicious
+python3 lab.py check --folder ~/suspects       # batch check
+python3 lab.py sinkhole              # mini fake internet (localhost)
+python3 lab.py panel                 # localhost web control panel
+python3 lab.py tune SL-demo --profile stealth-lab
+python3 lab.py pc create --name daily --os win11  # everyday PC VM
+python3 lab.py pc start PC-daily
+python3 lab.py guide                 # quick-start in terminal
+```

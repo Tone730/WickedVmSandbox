@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.2.0 — 2026-12-19
+
+Layered detection + protection, tripwire containment, normal-PC mode.
+55 subcommands total.
+
+- Detection: built-in rules engine (identity, PE structure, static
+  API/string combos, scripts incl. one-level PowerShell -enc decode,
+  container listing, PDF/Office indicators, anti-VM/anti-debug
+  *detection*), per-layer verdict scoring with confidence, MITRE
+  ATT&CK mapping, family tags (VT/MB/ClamAV), offline URL analysis
+  with defanging, hash reputation cache, custom rules via config,
+  batch check, report history, payload carving (`--carve`), guest
+  monitor scripts on the sample ISO + log parser, IOC exports
+  (blocklist/Suricata/STIX) and Sigma/YARA generation in every bundle,
+  screenshot + event timelines in run reports.
+- Protection: `lab.py layers` grades 21 isolation layers live;
+  `run` refuses to boot on FAIL and blocks known-malicious samples
+  (both overridable only with --i-understand-the-risk). Tripwire
+  L1 warn / L2 contain (disconnect+pause) / L3 self-destruct
+  (destroy disposable lab VM, evidence preserved, manifest
+  double-check), automatic in run/watch, manual via `lab.py tripwire`.
+- Normal-PC mode: `lab.py pc create|start|stop|panic-stop|snapshot|
+  restore|status|layers` — persistent full-clone daily driver, NAT,
+  audio, auto-snapshot, clipboard/drag-drop/shared-folder/USB/3D
+  opt-in with warnings, PC- prefix interlocked so lab
+  panic/gc/tripwire/run can never touch it.
+- Extras: mini fake-internet sinkhole, localhost web panel, memscan,
+  tuning presets + host sizing in doctor/tune, autorun artifact
+  scanner, Qubes-style trust labels (red/yellow/green) in
+  status/menu/dashboard, template hash verification + running-template
+  warning, attack-surface layers (3D/mic/webcam/legacy/passthrough/
+  Guest Additions), MacroRaptor-style macro heuristic, olevba/YARA-X
+  detection in tools, beginner docs/USER_GUIDE.md, PROTECTION_LAYERS.md,
+  FEATURE_COMPARISON.md, BEST_VM.md, `lab.py guide`/`tools`.
+
 ## 1.1.0 — 2026-12-19
 
 Test-a-file flow, a real sample ISO, and a deep audit's worth of fixes.

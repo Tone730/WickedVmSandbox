@@ -43,6 +43,11 @@
 #   .\lab.ps1 check .\suspicious.exe   # malicious-findings verdict report, no VM
 #   .\lab.ps1 run .\suspicious.exe     # test it in a clean VM + evidence bundle
 #   .\lab.ps1 pcap-summary .\captures\SL-demo.pcap
+#   .\lab.ps1 layers SL-demo           # grade protection layers
+#   .\lab.ps1 tripwire SL-demo --level 2
+#   .\lab.ps1 pc create --name daily --os win11   # normal-PC mode
+#   .\lab.ps1 pc start PC-daily
+#   .\lab.ps1 guide / tools / history / tune / panel / sinkhole
 #   .\lab.ps1 --help                   # lab.py help (also --version)
 
 param(
@@ -123,13 +128,23 @@ switch ($Command) {
     "run"             { Invoke-Lab (@("run") + $Rest) }
     "check"           { Invoke-Lab (@("check") + $Rest) }
     "pcap-summary"    { Invoke-Lab (@("pcap-summary") + $Rest) }
+    "layers"          { Invoke-Lab (@("layers") + $Rest) }
+    "tripwire"        { Invoke-Lab (@("tripwire") + $Rest) }
+    "tools"           { Invoke-Lab (@("tools") + $Rest) }
+    "guide"           { Invoke-Lab (@("guide") + $Rest) }
+    "history"         { Invoke-Lab (@("history") + $Rest) }
+    "memscan"         { Invoke-Lab (@("memscan") + $Rest) }
+    "sinkhole"        { Invoke-Lab (@("sinkhole") + $Rest) }
+    "panel"           { Invoke-Lab (@("panel") + $Rest) }
+    "tune"            { Invoke-Lab (@("tune") + $Rest) }
+    "pc"              { Invoke-Lab (@("pc") + $Rest) }
     "--help"          { Invoke-Lab (@("--help") + $Rest) }
     "-h"              { Invoke-Lab (@("--help") + $Rest) }
     "--version"       { Invoke-Lab (@("--version") + $Rest) }
     "raw"             { Invoke-Lab $Rest }
     default {
         Write-Host "Unknown command: $Command"
-        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, setup, mcp-server, status, dashboard, menu, audit, run, check, pcap-summary, --help, --version, raw"
+        Write-Host "Known: doctor, list, canary, evidence-status, create, base-images, start, stop, snapshot, restore, destroy, report, hash, quarantine, stage-iso, attach-iso, transfer-in, cape-submit, cape-submit-url, cape-status, cape-report, cape-list, cape-summary, triage, network-profiles, capture-start, capture-stop, harden, vrde, memdump, inetsim, benchmark, gc, panic, watch, verify-isolation, setup, mcp-server, status, dashboard, menu, audit, run, check, pcap-summary, layers, tripwire, tools, guide, history, memscan, sinkhole, panel, tune, pc, --help, --version, raw"
         exit 1
     }
 }
