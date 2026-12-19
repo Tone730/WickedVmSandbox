@@ -46,16 +46,37 @@ These come up a lot, so stated plainly:
 
 ## Hardening: what's covered and what isn't
 
-`lab.py harden` spoofs the VirtualBox fingerprints malware checks for most often (MITRE ATT&CK T1497.001): the MAC OUI, BIOS/DMI strings, disk model name, and — with `--paravirt none` — the CPUID hypervisor-present bit and hypervisor vendor leaf (the officially-confirmed VirtualBox fix for that specific, heavily-used check). Running `lab.py harden <name>` (or `doctor`) prints the current list of known gaps this does **not** close — ACPI table OEM IDs, CPU feature/model spoofing, user-activity-pattern checks, and Guest Additions' own artifacts — rather than letting "hardened" imply more than it does. Treat a hardened VM the same as an unhardened one from a containment standpoint; hardening buys *visibility into real malware behavior* (a sample that would otherwise sandbox-evade and sit idle), not safety.
+`lab.py harden` spoofs the VirtualBox fingerprints malware checks for most often (MITRE ATT&CK T1497.001): the MAC OUI, BIOS/DMI strings, disk model name, and — by default (`--paravirt none`; `--paravirt minimal` opts out) — the CPUID hypervisor-present bit and hypervisor vendor leaf (the officially-confirmed VirtualBox fix for that specific, heavily-used check). Running `lab.py harden <name>` (or `doctor`) prints the current list of known gaps this does **not** close — ACPI table OEM IDs, CPU feature/model spoofing, user-activity-pattern checks, and Guest Additions' own artifacts — rather than letting "hardened" imply more than it does. Treat a hardened VM the same as an unhardened one from a containment standpoint; hardening buys *visibility into real malware behavior* (a sample that would otherwise sandbox-evade and sit idle), not safety.
 
 ## VirusTotal lookups: what actually leaves your machine
 
-`triage --vt-lookup` (and the MCP `lab_triage_file` tool's `vt_lookup` option) send **only a file's SHA-256 hash** to VirusTotal's public API — never the file's bytes. This is a reputation check against a hash that may already be in VT's corpus, not a submission; `vt_lookup.py` has no code path that reads or transmits file contents, only a 64-character hex digest it already computed locally. A 404 response (hash not in VT's corpus) is the expected, common case for your own test files and anything novel — it is reported as `"found": false`, not as an error. The key itself is stored in `config.json` only, is excluded from every audit-log entry by `audit.py`'s existing key/token/secret scrubbing, and is never printed back to the terminal once saved. The lookup is entirely opt-in: nothing in this project calls out to VirusTotal unless you pass `--vt-lookup` or set `vt_lookup: true` on an MCP call, and everything else works identically with `vt_api_key` left unset.
+`triage --vt-lookup` (and the MCP `lab_triage_file` tool's `vt_lookup` option) send **only a file's SHA-256 hash** to VirusTotal's public API — never the file's bytes. This is a reputation check against a hash that may already be in VT's corpus, not a submission; `vt_lookup.py` has no code path that reads or transmits file contents, only a 64-character hex digest it already computed locally. A 404 response (hash not in VT's corpus) is the expected, common case for your own test files and anything novel — it is reported as `"found": false`, not as an error. The key itself is stored in `config.json` only, is excluded from every audit-log entry by `audit.py`'s existing key/token/secret scrubbing, and is never printed back to the terminal once saved. When it runs: `triage --vt-lookup` and an MCP `vt_lookup: true` call are opt-in, but **`check` and `run` do the VT hash lookup by default whenever `vt_api_key` is configured** — pass `--no-vt-lookup` to skip it. With no key configured, nothing calls out to VirusTotal at all.
 
-`triage --mb-lookup` behaves the same way against abuse.ch's MalwareBazaar (`malware_bazaar.py`): a POST of only `query=get_info` and the SHA-256 hash, never the file itself, over HTTPS to `mb-api.abuse.ch`. The optional `mb_auth_key` in `config.json` is only used to raise the rate limit (the lookup works without a key at the shared public limit); it follows the same scrubbing and opt-in rules as `vt_api_key`.
+MalwareBazaar (`--mb-lookup` on `triage`/`check`/`run`, always opt-in) behaves the same way against abuse.ch (`malware_bazaar.py`): a POST of only `query=get_info` and the SHA-256 hash, never the file itself, over HTTPS to `mb-api.abuse.ch`. The optional `mb_auth_key` in `config.json` is only used to raise the rate limit (the lookup works without a key at the shared public limit); it follows the same scrubbing rules as `vt_api_key`.
 
-`triage --clamav` (`clamav_scan.py`) is entirely local — it runs the `clamscan` CLI (free open-source antivirus; `apt install clamav` / `brew install clamav`) against the file on disk. Nothing leaves the machine at all. The scanner is capped at a 60-second wall-clock timeout so a hung scan can't block the command, and every failure mode (binary missing, timeout, OS error, exit-code 2 scanner error) returns a structured `{"available": …, "error": …}` dict rather than raising.
+ClamAV (`triage --clamav`; on by default in `check`/`run` when `clamscan` is installed, `--no-clamav` to skip; `clamav_scan.py`) is entirely local — it runs the `clamscan` CLI (free open-source antivirus; `apt install clamav` / `brew install clamav`) against the file on disk. Nothing leaves the machine at all. The scanner is capped at a 60-second wall-clock timeout so a hung scan can't block the command, and every failure mode (binary missing, timeout, OS error, exit-code 2 scanner error) returns a structured `{"available": …, "error": …}` dict rather than raising.
 
 ## MCP server: a deliberately narrower surface than the CLI
 
 `lab.py mcp-server` (see [docs/MCP.md](docs/MCP.md)) exposes a small, read-mostly subset of this project's functionality to MCP clients (Claude Desktop, Claude Code, or any other MCP-speaking agent). An MCP client is treated as an untrusted caller — the same caution this project applies to a malware sample — because it may be driven by a prompt-injected document or a runaway agent loop rather than a human typing a command. `create` / `start` / `stop` / `restore` / `snapshot` / `destroy` / `transfer-in` / `cape-submit` are **never** exposed as MCP tools, with or without `--allow-actions`; that flag adds only `lab_panic` (which can exclusively *stop* VMs, never start or create one) and `lab_quarantine_file` (which can exclusively move a file *away* from circulation, never into a VM). Anything that creates, destroys, starts a VM, or moves a file into one remains CLI-only, run by a human directly.
+
+The MCP file tools are additionally path-restricted: `lab_triage_file`
+and `lab_quarantine_file` only touch files under an allowlist root
+(default: the lab/repo root; the operator can move it with the
+`SANDBOX_LAB_MCP_FILE_ROOT` environment variable in the server
+process's environment — see docs/MCP.md), with symlinks resolved
+before the check. `lab_quarantine_file` moves the file by default
+(`keep_original=false`) and writes an audit-log entry. Malformed
+JSON-RPC returns an error instead of crashing the server, and the
+action tools refuse JSON-RPC notifications (no `id`), so a
+fire-and-forget message can't trigger a state change unseen.
+
+## `check` / `run` verdicts
+
+`lab.py check` never executes the file and needs no VM; `lab.py run`
+never executes it on the host and never auto-executes it in the guest
+(the human copies it from the read-only sample DVD and runs it inside
+the disposable VM). Their verdicts are `malicious` / `suspicious` /
+`no_findings` / `unknown` — never "safe". `no_findings` means nothing
+examined flagged the file; per the rules above, that is not proof of
+safety and not a reason to copy the file back into everyday use.

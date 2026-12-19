@@ -1,5 +1,71 @@
 # Changelog
 
+## 1.1.0 — 2026-12-19
+
+Test-a-file flow, a real sample ISO, and a deep audit's worth of fixes.
+45 subcommands total.
+
+- New `lab.py check <file>`: malicious-findings verdict report with no
+  VM and no execution — static triage + scanners, written as a
+  `report.json`/`report.html`/`report.md` bundle under `reports/`
+  (`--out` to choose). Verdicts are `malicious` / `suspicious` /
+  `no_findings` / `unknown`, never "safe". ClamAV runs locally by
+  default (`--no-clamav`), the VirusTotal hash lookup runs by default
+  when `vt_api_key` is configured (`--no-vt-lookup`), MalwareBazaar is
+  opt-in (`--mb-lookup`), `--yara-rules` adds YARA. Only the SHA-256
+  ever leaves the machine.
+- New `lab.py run <file>`: the whole sandbox session in one command —
+  `check` first, clone a clean VM (`--name`/`--os`/`--network`),
+  harden, attach the sample on a read-only ISO as the guest DVD, start
+  with a GUI by default (`--headless`), packet capture (`--no-capture`),
+  you copy the sample from the DVD to the guest desktop and test it
+  (never auto-executed, never on the host), Enter/`--timeout` (default
+  300s) ends it, then screenshot, stop, capture summary, restore the
+  clean snapshot if the clone has one else stop+keep
+  (`--keep-vm`/`--destroy` override), and an evidence bundle with the
+  verdict report. Failures still write a partial report.
+- New `lab.py pcap-summary <file.pcap> [--json]`: flows, DNS, HTTP,
+  TLS SNI, and unique IPs/domains from a classic pcap (not pcapng; no
+  TCP reassembly), no Wireshark needed.
+- `stage-iso`/`transfer-in` now build a **real ISO9660/Joliet `.iso`**
+  in `staging/` — the sample keeps its original filename inside, plus
+  a `README.TXT` manifest with its SHA-256. Previously they copied the
+  raw file, which VirtualBox rejects as a DVD medium, so attaching a
+  staged sample could not actually work.
+- `--dry-run` now mutates nothing for every command: no files written,
+  nothing submitted, no VM changed.
+- `benchmark` requires a powered-off VM or `--yes`, and warns that it
+  power-cycles/restores, destroying the live session.
+- `harden` defaults to `--paravirt none` (hides the CPUID
+  hypervisor-present bit); `--paravirt minimal` opts out.
+- Menu lists `check`/`run`/`pcap-summary` first under "Test a file"
+  (it still omits `mcp-server` and `menu` itself).
+- Config/`vm_prefix` validation: malformed config values and unsafe VM
+  prefixes are rejected with clear errors instead of being trusted.
+- Security fixes from the audit: credential leak via HTTP redirects
+  (auth headers no longer follow a redirect to another host), path
+  traversal in file/evidence handling, MCP hardening (file-path
+  allowlist root — `SANDBOX_LAB_MCP_FILE_ROOT`, default the lab root —
+  for triage/quarantine, quarantine moves by default and writes an
+  audit entry, malformed JSON-RPC returns errors instead of crashing,
+  action tools refuse notifications), audit-log secret scrubbing
+  strengthened, and ClamAV argument injection (a crafted filename can
+  no longer be parsed as `clamscan` flags).
+- `lab.ps1` gained `check`/`run`/`pcap-summary`/`--help` and preserves
+  `lab.py`'s exact exit code.
+- Docs corrections: README/QUICKSTART now lead with `check`/`run`;
+  fixed the broken `.\lab.ps1 create -Name demo` example, sequential
+  examples that reused a VM name or toggled VRDE on a running VM,
+  stale host-specific text, subcommand counts (45), the claim that
+  packet capture is bounded (it isn't — the pcap grows until
+  `capture-stop`), and the menu covering "every command".
+  SIMULATED_INTERNET.md now states honestly that the host cannot SSH
+  to the INetSim VM's internal-network address (needs a second
+  host-only NIC — never bridged — or guestcontrol/console, plus
+  passwordless sudo for the `systemctl` commands), and that
+  snapshotting a victim clone doesn't make future creates inherit its
+  DNS (configure DNS in the base image).
+
 ## 1.0.0 — unreleased
 
 Finishing pass on top of the P0–P18 feature work (see `docs/ROADMAP.md`):

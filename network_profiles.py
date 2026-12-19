@@ -83,15 +83,24 @@ class UnknownProfileError(KeyError):
 
 
 def resolve_profile(name: str) -> NetworkProfile:
+    known = ", ".join(sorted(set(PROFILES) | set(LEGACY_ALIASES)))
+    if not isinstance(name, str):
+        # Also covers unhashable types (list/dict), which would otherwise
+        # crash the dict lookup with a bare TypeError.
+        raise UnknownProfileError(
+            f"Unknown network profile {name!r}; known: {known}")
     key = LEGACY_ALIASES.get(name, name)
     try:
         return PROFILES[key]
     except KeyError as exc:
-        known = ", ".join(sorted(set(PROFILES) | set(LEGACY_ALIASES)))
         raise UnknownProfileError(f"Unknown network profile {name!r}; known: {known}") from exc
 
 
 def legacy_nic_string(profile: NetworkProfile) -> str:
     """Map a profile back to the "isolated"/"nat"/"none" strings create_plan()
     already validates and tests expect, so create_plan's contract never changes."""
-    return {"none": "none", "intnet": "isolated", "nat": "nat"}[profile.nic_mode]
+    nic_mode = getattr(profile, "nic_mode", None)
+    try:
+        return {"none": "none", "intnet": "isolated", "nat": "nat"}[nic_mode]
+    except (KeyError, TypeError) as exc:
+        raise UnknownProfileError(f"Unknown network profile {profile!r}") from exc

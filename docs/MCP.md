@@ -41,7 +41,40 @@ not an oversight.
 | `lab_doctor` | Same checks as `lab.py doctor` |
 | `lab_network_profiles` | List network egress profiles and their risk level |
 | `lab_audit_tail` | Show recent audit-log entries (secrets already scrubbed) |
-| `lab_triage_file` | Static triage of a file already on disk: type, entropy, hashes, PE overview, optional VirusTotal hash lookup |
+| `lab_triage_file` | Static triage of a file under the file allowlist root (below): type, entropy, hashes, PE overview, optional VirusTotal hash lookup |
+
+## File-path allowlist
+
+`lab_triage_file` and `lab_quarantine_file` only touch files under an
+allowlist root — by default the lab root (the repo directory, the same
+tree `quarantine/` and `logs/` live in). The operator can point it
+elsewhere with the `SANDBOX_LAB_MCP_FILE_ROOT` environment variable in
+the **server process's** environment (which the MCP client does not
+control); use the OS path separator (`:` on Linux/macOS, `;` on
+Windows) to allow several roots. Paths are resolved, symlinks
+included, before the check — so a symlink inside the root pointing
+outside it is refused, as is any path outside the root. Relative paths
+resolve against the (first) allowlist root, not the working directory.
+To let triage reach a downloads folder, for example, set it in the
+client config's `env` block:
+
+```json
+      "env": { "SANDBOX_LAB_MCP_FILE_ROOT": "/absolute/path/to/downloads" }
+```
+
+`lab_quarantine_file` **moves** the file by default
+(`keep_original` defaults to `false`; pass `true` to copy instead) and
+writes an audit-log entry, same as the CLI path. Boolean arguments are
+strict — the string `"false"` is an error, never truthy.
+
+## Protocol hardening
+
+Malformed JSON-RPC gets a proper error response (`-32700` parse error /
+`-32600` invalid request) instead of crashing the server, and input
+lines are length-capped. Action tools (`lab_panic`,
+`lab_quarantine_file`) refuse JSON-RPC **notifications** (requests with
+no `id`): a fire-and-forget message must never trigger a state-changing
+action whose result nobody will see.
 
 ## Setup
 

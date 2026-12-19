@@ -85,9 +85,11 @@ class BuildHardeningPlanTests(unittest.TestCase):
         plan, _ = build_hardening_plan("SL-test", paravirtprovider="none")
         self.assertIn(["modifyvm", "SL-test", "--paravirtprovider", "none"], plan)
 
-    def test_default_paravirt_is_minimal_unchanged_for_backward_compat(self):
+    def test_default_paravirt_is_none_hides_hypervisor_bit(self):
+        # Audit fix: default must hide the CPUID hypervisor tell, not
+        # leave paravirtprovider=minimal.
         plan, _ = build_hardening_plan("SL-test")
-        self.assertIn(["modifyvm", "SL-test", "--paravirtprovider", "minimal"], plan)
+        self.assertIn(["modifyvm", "SL-test", "--paravirtprovider", "none"], plan)
 
 
 class BuildCpuidHypervisorHideCommandTests(unittest.TestCase):

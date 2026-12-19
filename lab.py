@@ -7,7 +7,9 @@ use a separate physical Linux analysis host running CAPEv2 + KVM (see SECURITY.m
 from __future__ import annotations
 
 import argparse
+import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,18 +29,22 @@ import clamav_scan
 import dashboard_html
 import evidence
 import hardening
+import iso9660_writer
 import ioc_export
 import malware_bazaar
 import network_profiles
 import notify
+import pcap_summary
 import report_html
 import report_summary
 import triage
+import verdict
 import vt_lookup
 
 ROOT = Path(__file__).resolve().parent
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class _Ansi:
@@ -208,37 +215,147 @@ class LabConfig:
     inetsim_ssh_key: str | None = None
 
     @classmethod
-    def load(cls, path: Path) -> "LabConfig":
+    def load(cls, path: Path, *, explicit: bool | None = None) -> "LabConfig":
+        """Load and schema-validate a config file.
+
+        Silent defaults are only for the built-in default path
+        (``ROOT/config.json``) when it does not exist yet. An explicitly
+        named config that is missing is an error -- silently falling back
+        to defaults would run against the wrong lab. ``explicit=None``
+        infers explicitness from whether ``path`` is the default path.
+        Unknown keys keep the historical behavior: they are an error.
+        """
+        path = Path(path)
+        if explicit is None:
+            explicit = path.absolute() != (ROOT / "config.json").absolute()
         values = asdict(cls())
         if path.exists():
-            with path.open("r", encoding="utf-8") as handle:
-                supplied = json.load(handle)
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    supplied = json.load(handle)
+            except json.JSONDecodeError as exc:
+                raise LabError(f"Invalid JSON in config file {path}: {exc}") from exc
+            except OSError as exc:
+                raise LabError(f"Cannot read config file {path}: {exc}") from exc
+            if not isinstance(supplied, dict):
+                raise LabError(
+                    f"Invalid config file {path}: top level must be a JSON object, "
+                    f"got {type(supplied).__name__}")
             unknown = set(supplied) - set(values)
             if unknown:
                 raise LabError(f"Unknown config keys: {', '.join(sorted(unknown))}")
             values.update(supplied)
+        elif explicit:
+            raise LabError(f"Config file does not exist: {path}")
+        cls._validate_values(values, path)
         config = cls(**values)
         try:
             network_profiles.resolve_profile(config.default_network)
         except network_profiles.UnknownProfileError as exc:
-            raise LabError(str(exc)) from exc
+            raise LabError(f"Invalid config file {path}: default_network: {exc}") from exc
         if not NAME_RE.fullmatch(config.internal_network):
-            raise LabError("internal_network contains unsupported characters")
+            raise LabError(
+                f"Invalid config file {path}: internal_network contains unsupported characters")
         return config
+
+    @staticmethod
+    def _validate_values(values: dict, path: Path) -> None:
+        def fail(key: str, requirement: str) -> None:
+            raise LabError(f"Invalid config file {path}: {key} {requirement}")
+
+        # vm_prefix is the safety boundary for every destructive command:
+        # an empty prefix would match every VM on the host.
+        prefix = values.get("vm_prefix")
+        if not isinstance(prefix, str) or not VM_PREFIX_RE.fullmatch(prefix):
+            fail("vm_prefix",
+                 "must be a non-empty string matching ^[A-Za-z0-9][A-Za-z0-9._-]*$ "
+                 f"(got {prefix!r})")
+
+        for key in ("base_vm", "base_snapshot", "default_network",
+                    "internal_network", "cape_api_key_env", "inetsim_ssh_user"):
+            value = values.get(key)
+            if not isinstance(value, str) or not value.strip():
+                fail(key, f"must be a non-empty string (got {value!r})")
+
+        for key in ("vboxmanage", "cape_base_url", "notify_webhook_url",
+                    "vt_api_key", "mb_auth_key", "inetsim_host", "inetsim_ssh_key"):
+            value = values.get(key)
+            if value is not None and not isinstance(value, str):
+                fail(key, f"must be a string or null (got {value!r})")
+
+        # Ints must be real ints -- bool is an int subclass and a JSON
+        # string like "2" must not slip through to arithmetic later.
+        positive_ints = ("default_cpus", "default_memory_mb", "max_cpus",
+                         "max_memory_mb", "evidence_max_total_mb",
+                         "evidence_max_runs", "cape_timeout_s")
+        for key in positive_ints:
+            value = values.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                fail(key, f"must be a positive integer (got {value!r})")
+        stale_days = values.get("stale_vm_days")
+        if isinstance(stale_days, bool) or not isinstance(stale_days, int) or stale_days < 0:
+            fail("stale_vm_days", f"must be a non-negative integer (got {stale_days!r})")
+        if values["default_memory_mb"] < 512:
+            fail("default_memory_mb", "must be at least 512")
+        if values["max_memory_mb"] < 512:
+            fail("max_memory_mb", "must be at least 512")
+        if values["default_cpus"] > values["max_cpus"]:
+            fail("default_cpus", "must not exceed max_cpus")
+        if values["default_memory_mb"] > values["max_memory_mb"]:
+            fail("default_memory_mb", "must not exceed max_memory_mb")
+
+        if not isinstance(values.get("cape_verify_tls"), bool):
+            fail("cape_verify_tls",
+                 f"must be true or false (got {values.get('cape_verify_tls')!r})")
+
+        budgets = values.get("perf_budgets")
+        if budgets is not None:
+            if not isinstance(budgets, dict):
+                fail("perf_budgets", f"must be an object or null (got {budgets!r})")
+            for label, budget in budgets.items():
+                if (isinstance(budget, bool)
+                        or not isinstance(budget, (int, float))
+                        or not math.isfinite(budget) or budget < 0):
+                    fail(f"perf_budgets.{label}",
+                         f"must be a non-negative number (got {budget!r})")
+
+        images = values.get("base_images")
+        if images is not None:
+            if not isinstance(images, dict):
+                fail("base_images", f"must be an object or null (got {images!r})")
+            for os_name, image in images.items():
+                if not isinstance(image, dict):
+                    fail(f"base_images.{os_name}",
+                         f"must be an object (got {image!r})")
+                for sub_key, sub_value in image.items():
+                    if sub_key not in {"base_vm", "base_snapshot"}:
+                        fail(f"base_images.{os_name}.{sub_key}", "is not a known key")
+                    if not isinstance(sub_value, str) or not sub_value.strip():
+                        fail(f"base_images.{os_name}.{sub_key}",
+                             f"must be a non-empty string (got {sub_value!r})")
 
 
 def require_safe_name(name: str, prefix: str | None = None) -> None:
-    if not NAME_RE.fullmatch(name):
+    if prefix is not None and (not isinstance(prefix, str)
+                                or not VM_PREFIX_RE.fullmatch(prefix)):
+        # An empty/invalid prefix would silently match every VM on the
+        # host; never let it act as "no restriction".
+        raise LabError(
+            f"Invalid vm_prefix {prefix!r}: must be non-empty and match "
+            "^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise LabError("VM names may contain only letters, digits, '.', '_' and '-' (max 64)")
     if prefix and not name.startswith(prefix):
         raise LabError(f"Refusing to operate on non-lab VM; expected prefix {prefix!r}")
 
 
 def validate_resources(cpus: int, memory_mb: int, config: LabConfig) -> None:
-    if not 1 <= cpus <= config.max_cpus:
-        raise LabError(f"cpus must be between 1 and {config.max_cpus}")
-    if not 512 <= memory_mb <= config.max_memory_mb:
-        raise LabError(f"memory must be between 512 and {config.max_memory_mb} MB")
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or not 1 <= cpus <= config.max_cpus:
+        raise LabError(f"--cpus must be between 1 and {config.max_cpus} (got {cpus!r})")
+    if (isinstance(memory_mb, bool) or not isinstance(memory_mb, int)
+            or not 512 <= memory_mb <= config.max_memory_mb):
+        raise LabError(
+            f"--memory-mb must be between 512 and {config.max_memory_mb} MB (got {memory_mb!r})")
 
 
 PURPOSES = {
@@ -303,7 +420,7 @@ class VBox:
     def run(self, *args: str, check: bool = True) -> str:
         command = [self.executable, *args]
         if self.dry_run:
-            print("+ " + (subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)))
+            print("DRY RUN: would run: + " + (subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)))
             return ""
         try:
             result = subprocess.run(
@@ -344,7 +461,7 @@ class SSHRunner:
             command += ["-i", self.key]
         command += [f"{self.user}@{self.host}", remote_command]
         if self.dry_run:
-            print("+ " + (subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)))
+            print("DRY RUN: would run: + " + (subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)))
             return ""
         try:
             result = subprocess.run(
@@ -411,10 +528,14 @@ class Lab:
         if not os_name:
             return None, None
         images = self.config.base_images or {}
+        if not isinstance(images, dict):
+            raise LabError("base_images in config must be an object")
         image = images.get(os_name)
         if image is None:
-            known = ", ".join(sorted(images)) or "(none configured)"
+            known = ", ".join(sorted(str(k) for k in images)) or "(none configured)"
             raise LabError(f"Unknown --os {os_name!r}; configured base_images: {known}")
+        if not isinstance(image, dict):
+            raise LabError(f"base_images.{os_name} in config must be an object")
         return image.get("base_vm"), image.get("base_snapshot")
 
     def create(self, args: argparse.Namespace) -> None:
@@ -425,8 +546,11 @@ class Lab:
         os_base_vm, os_snapshot = self.resolve_base_image(getattr(args, "os", None))
         base_vm = args.base_vm or os_base_vm or self.config.base_vm
         snapshot = args.snapshot or os_snapshot or self.config.base_snapshot
-        cpus = args.cpus or self.config.default_cpus
-        memory = args.memory_mb or self.config.default_memory_mb
+        # is-not-None, not truthiness: an explicit --cpus 0 / --memory-mb 0
+        # (or a negative) is a user error to report, not a silent default.
+        cpus = args.cpus if getattr(args, "cpus", None) is not None else self.config.default_cpus
+        memory = (args.memory_mb if getattr(args, "memory_mb", None) is not None
+                  else self.config.default_memory_mb)
         network_name = args.network or self.config.default_network
         purpose = getattr(args, "purpose", None) or "analysis"
         try:
@@ -446,20 +570,45 @@ class Lab:
         if name in existing:
             raise LabError(f"VM {name!r} already exists")
 
-        for command in create_plan(self.config, name, base_vm, snapshot, cpus, memory, network, purpose=purpose):
-            self.vbox.run(*command)
+        plan = create_plan(self.config, name, base_vm, snapshot, cpus, memory,
+                           network, purpose=purpose)
+        cloned = False
+        try:
+            for command in plan:
+                self.vbox.run(*command)
+                if command and command[0] == "clonevm":
+                    cloned = True
 
-        # A base image must not silently give a clone access to host folders.
-        if not self.vbox.dry_run:
-            info = parse_machine_info(self.vbox.run("showvminfo", name, "--machinereadable"))
-            for key, folder in info.items():
-                if re.fullmatch(r"SharedFolderNameMachineMapping\d+", key):
-                    self.vbox.run("sharedfolder", "remove", name, "--name", folder)
-            self.write_manifest(name, base_vm, snapshot, cpus, memory, network, profile.name, purpose)
+            # A base image must not silently give a clone access to host folders.
+            if not self.vbox.dry_run:
+                info = parse_machine_info(self.vbox.run("showvminfo", name, "--machinereadable"))
+                for key, folder in info.items():
+                    if re.fullmatch(r"SharedFolderNameMachineMapping\d+", key):
+                        self.vbox.run("sharedfolder", "remove", name, "--name", folder)
+                self.write_manifest(name, base_vm, snapshot, cpus, memory, network,
+                                    profile.name, purpose)
+        except Exception:
+            if cloned and not self.vbox.dry_run:
+                # Partial create: don't leave a half-configured clone
+                # registered. Rollback failure must not mask the
+                # original error, so report it and re-raise the original.
+                try:
+                    self.vbox.run("unregistervm", name, "--delete")
+                    print(f"Rolled back partially-created VM {name} after a create failure.",
+                          file=sys.stderr)
+                except Exception as rollback_exc:  # noqa: BLE001 - report, don't mask
+                    print(f"WARNING: rollback of partially-created VM {name} failed: "
+                          f"{rollback_exc}; remove it manually with "
+                          f"`VBoxManage unregistervm {name} --delete`", file=sys.stderr)
+            raise
         self._log("create", name=name, base_vm=base_vm, snapshot=snapshot,
                    cpus=cpus, memory_mb=memory, network=network, network_profile=profile.name,
                    risk=profile.risk, purpose=purpose)
-        print(f"Created {name} ({profile.name}, {cpus} CPU, {memory} MB, purpose={purpose})")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would create {name} ({profile.name}, {cpus} CPU, "
+                  f"{memory} MB, purpose={purpose}); nothing was created.")
+        else:
+            print(f"Created {name} ({profile.name}, {cpus} CPU, {memory} MB, purpose={purpose})")
 
     def write_manifest(self, name: str, base_vm: str, snapshot: str,
                        cpus: int, memory: int, network: str, network_profile: str | None = None,
@@ -506,37 +655,111 @@ class Lab:
         self.vbox.run("snapshot", name, "take", snapshot, "--description", "sandbox-lab checkpoint")
         self._log("snapshot", name=name, snapshot=snapshot)
 
+    def manifest_scan(self) -> tuple[list[dict], list[dict]]:
+        """Scan ``runs/<prefix>*.json`` manifests.
+
+        Returns ``(entries, problems)``: entries are
+        ``{"path": Path, "name": str, "data": dict}`` for manifests that
+        are readable JSON objects; problems are
+        ``{"path": Path, "name": str, "error": str}`` for files that are
+        unreadable, invalid JSON, or not a JSON object. A malformed
+        manifest must never crash gc/status/dashboard/isolation -- it is
+        skipped and reported instead. Field-level type problems inside an
+        otherwise-object manifest are handled by each consumer, which can
+        report them in context.
+        """
+        runs_dir = ROOT / "runs"
+        entries: list[dict] = []
+        problems: list[dict] = []
+        if not runs_dir.exists():
+            return entries, problems
+        # vm_prefix is validated on config load, but a directly-constructed
+        # config could still carry glob metacharacters; escape them so the
+        # pattern can only ever match this lab's own manifests.
+        pattern = glob.escape(self.config.vm_prefix) + "*.json"
+        for path in sorted(runs_dir.glob(pattern)):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                problems.append({"path": path, "name": path.stem,
+                                 "error": f"unreadable/invalid JSON manifest: {exc}"})
+                continue
+            if not isinstance(data, dict):
+                problems.append({"path": path, "name": path.stem,
+                                 "error": f"manifest is not a JSON object "
+                                          f"(got {type(data).__name__})"})
+                continue
+            name = data.get("name")
+            entries.append({"path": path,
+                            "name": name if isinstance(name, str) and name else path.stem,
+                            "data": data})
+        return entries, problems
+
+    @staticmethod
+    def _report_manifest_problems(problems: list[dict]) -> None:
+        for problem in problems:
+            print(f"WARNING: skipping malformed manifest {problem['path']}: "
+                  f"{problem['error']}", file=sys.stderr)
+
     def stale_vms(self, days: int | None = None) -> list[dict]:
         """Lab VMs whose manifest (`runs/<name>.json`, written at `create`
         time) is older than the retention window -- flagged for `gc`, never
         destroyed automatically. Linked clones are easy to forget and not
-        free to leave on disk indefinitely."""
+        free to leave on disk indefinitely. Malformed manifests are
+        skipped and reported on stderr, never fatal."""
+        stale, _problems = self.stale_vms_with_problems(days)
+        return stale
+
+    def stale_vms_with_problems(
+            self, days: int | None = None) -> tuple[list[dict], list[dict]]:
         threshold_days = self.config.stale_vm_days if days is None else days
-        runs_dir = ROOT / "runs"
-        if not runs_dir.exists():
-            return []
+        if (isinstance(threshold_days, bool)
+                or not isinstance(threshold_days, (int, float))
+                or not math.isfinite(threshold_days) or threshold_days < 0):
+            raise LabError(f"--days must be a non-negative number (got {threshold_days!r})")
+        entries, problems = self.manifest_scan()
+        self._report_manifest_problems(problems)
         now = datetime.now(timezone.utc)
         stale = []
-        for path in sorted(runs_dir.glob(f"{self.config.vm_prefix}*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+        for entry in entries:
+            data, path = entry["data"], entry["path"]
+            if "name" in data and not isinstance(data["name"], str):
+                problem = {"path": path, "name": path.stem,
+                           "error": f"manifest 'name' is not a string "
+                                    f"(got {type(data['name']).__name__})"}
+                problems.append(problem)
+                self._report_manifest_problems([problem])
                 continue
             created = data.get("created_utc")
-            if not created:
+            if not isinstance(created, str) or not created:
+                problem = {"path": path, "name": path.stem,
+                           "error": "manifest 'created_utc' is missing or not a string "
+                                    f"(got {created!r})"}
+                problems.append(problem)
+                self._report_manifest_problems([problem])
                 continue
             try:
-                created_dt = datetime.fromisoformat(created)
+                created_dt = datetime.fromisoformat(created.replace("Z", "+00:00")
+                                                    if created.endswith("Z") else created)
             except ValueError:
+                problem = {"path": path, "name": path.stem,
+                           "error": f"manifest 'created_utc' is not a valid timestamp: {created!r}"}
+                problems.append(problem)
+                self._report_manifest_problems([problem])
                 continue
+            if created_dt.tzinfo is None:
+                # A naive timestamp in a field named *_utc is UTC by
+                # definition; comparing it to an aware "now" would crash.
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
             age_days = (now - created_dt).total_seconds() / 86400
             if age_days >= threshold_days:
                 stale.append({
-                    "name": data.get("name", path.stem),
+                    "name": entry["name"],
                     "created_utc": created,
                     "age_days": round(age_days, 1),
+                    "path": path,
                 })
-        return stale
+        return stale, problems
 
     def isolation_report(self) -> list[dict]:
         """Read-only check of what each lab VM's manifest actually recorded
@@ -547,20 +770,44 @@ class Lab:
         machine-readable field name. A VM flagged here isn't necessarily
         wrong -- purpose=testing VMs legitimately loosen some of this for
         usability -- but it should be a choice you made on purpose, not a
-        surprise."""
-        runs_dir = ROOT / "runs"
-        if not runs_dir.exists():
-            return []
+        surprise. Malformed manifests/fields are reported as concerns,
+        never a crash."""
+        entries, problems = self.manifest_scan()
         results = []
-        for path in sorted(runs_dir.glob(f"{self.config.vm_prefix}*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            channels = data.get("data_channels", {})
-            profile_name = data.get("network_profile")
-            risk = network_profiles.PROFILES.get(profile_name).risk if profile_name in network_profiles.PROFILES else "unknown"
+        for problem in problems:
+            results.append({
+                "name": problem["name"],
+                "purpose": "unknown",
+                "network_profile": None,
+                "network_risk": "unknown",
+                "data_channels": {},
+                "concerns": [f"malformed manifest skipped: {problem['error']}"],
+                "clean": False,
+                "malformed": True,
+            })
+        for entry in entries:
+            data = entry["data"]
             concerns = []
+            if "name" in data and not isinstance(data["name"], str):
+                concerns.append("manifest 'name' is not a string")
+            channels = data.get("data_channels", {})
+            if not isinstance(channels, dict):
+                concerns.append(
+                    f"manifest 'data_channels' is malformed (got "
+                    f"{type(channels).__name__}, expected an object)")
+                channels = {}
+            profile_name = data.get("network_profile")
+            if profile_name is not None and not isinstance(profile_name, str):
+                concerns.append(
+                    f"manifest 'network_profile' is malformed (got "
+                    f"{type(profile_name).__name__}, expected a string)")
+                profile_name = None
+            purpose = data.get("purpose", "unknown")
+            if not isinstance(purpose, str):
+                concerns.append("manifest 'purpose' is not a string")
+                purpose = "unknown"
+            risk = (network_profiles.PROFILES[profile_name].risk
+                    if profile_name in network_profiles.PROFILES else "unknown")
             if channels.get("clipboard"):
                 concerns.append("clipboard enabled (host<->guest data channel)")
             if channels.get("drag_and_drop"):
@@ -572,19 +819,20 @@ class Lab:
             if risk == "high":
                 concerns.append(f"network profile {profile_name!r} is high-risk (real egress)")
             results.append({
-                "name": data.get("name", path.stem),
-                "purpose": data.get("purpose", "unknown"),
+                "name": entry["name"],
+                "purpose": purpose,
                 "network_profile": profile_name,
                 "network_risk": risk,
                 "data_channels": channels,
                 "concerns": concerns,
                 "clean": not concerns,
             })
+        results.sort(key=lambda r: r["name"])
         return results
 
     def destroy(self, name: str, confirmed: bool) -> None:
         self.require_lab_vm(name)
-        if not confirmed:
+        if not confirmed and not self.vbox.dry_run:
             raise LabError("destroy is destructive; repeat with --yes")
         if not self.vbox.dry_run:
             info = parse_machine_info(self.vbox.run("showvminfo", name, "--machinereadable"))
@@ -595,7 +843,11 @@ class Lab:
         if manifest.exists() and not self.vbox.dry_run:
             manifest.unlink()
         self._log("destroy", name=name)
-        print(f"Destroyed {name}")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would destroy {name} (unregistervm --delete and remove "
+                  "its manifest); nothing was destroyed.")
+        else:
+            print(f"Destroyed {name}")
 
     def panic(self) -> list[dict]:
         """Break-glass kill switch: force-poweroff every lab VM (this
@@ -615,9 +867,10 @@ class Lab:
         not making someone think twice while something might be
         happening."""
         results: list[dict] = []
-        # vm_names() itself returns [] in dry-run (it can't enumerate without
-        # really calling VBoxManage), so dry-run naturally reports "nothing
-        # to stop" below rather than needing a separate branch here.
+        # In dry-run vm_names() returns [] because enumerating would mean
+        # really calling VBoxManage. Callers must not read that empty list
+        # as "nothing is running" -- the CLI's --dry-run panic path says
+        # explicitly that it cannot enumerate VMs in dry-run.
         names = [n for n in self.vm_names() if n.startswith(self.config.vm_prefix)]
         for name in names:
             try:
@@ -668,10 +921,14 @@ class Lab:
 
     def report(self, name: str) -> Path:
         self.require_lab_vm(name)
+        target = (ROOT / "reports"
+                  / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would run showvminfo for {name} and write {target}; "
+                  "nothing was written.")
+            return target
         info = parse_machine_info(self.vbox.run("showvminfo", name, "--machinereadable"))
-        target_dir = ROOT / "reports"
-        target_dir.mkdir(exist_ok=True)
-        target = target_dir / f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps({"name": name, "machine_info": info}, indent=2), encoding="utf-8")
         print(target)
         return target
@@ -684,7 +941,7 @@ class Lab:
         copies anything out of the guest.
         """
         self.require_lab_vm(name)
-        if not iso_path.is_file():
+        if not iso_path.is_file() and not self.vbox.dry_run:
             raise LabError(f"No such ISO: {iso_path}")
         self.vbox.run(
             "storageattach", name,
@@ -692,7 +949,11 @@ class Lab:
             "--type", "dvddrive", "--medium", str(iso_path),
         )
         self._log("attach_iso", name=name, iso_path=str(iso_path))
-        print(f"Attached {iso_path} to {name} (read-only optical drive)")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would attach {iso_path} to {name} (read-only optical "
+                  "drive); nothing was attached.")
+        else:
+            print(f"Attached {iso_path} to {name} (read-only optical drive)")
 
     def capture_start(self, name: str, iface: int, dest: Path) -> None:
         """Start a VBoxManage NIC trace (pcap) on a running VM.
@@ -707,11 +968,16 @@ class Lab:
         self.require_lab_vm(name)
         if not 1 <= iface <= 8:
             raise LabError("iface must be between 1 and 8")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not self.vbox.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
         self.vbox.run("controlvm", name, f"nictracefile{iface}", str(dest))
         self.vbox.run("controlvm", name, f"nictrace{iface}", "on")
         self._log("capture_start", name=name, iface=iface, dest=str(dest))
-        print(f"Capturing NIC {iface} traffic for {name} to {dest}")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would capture NIC {iface} traffic for {name} to {dest}; "
+                  "no capture was started.")
+        else:
+            print(f"Capturing NIC {iface} traffic for {name} to {dest}")
 
     def capture_stop(self, name: str, iface: int) -> None:
         self.require_lab_vm(name)
@@ -719,9 +985,24 @@ class Lab:
             raise LabError("iface must be between 1 and 8")
         self.vbox.run("controlvm", name, f"nictrace{iface}", "off")
         self._log("capture_stop", name=name, iface=iface)
-        print(f"Stopped capture on NIC {iface} for {name}")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would stop capture on NIC {iface} for {name}; "
+                  "nothing was changed.")
+        else:
+            print(f"Stopped capture on NIC {iface} for {name}")
 
-    def harden(self, name: str, mac: str | None, paravirt: str = "minimal",
+    def screenshot(self, name: str, dest: Path) -> Path:
+        """Save a PNG of the guest display (VBoxManage controlvm
+        screenshotpng). Best-effort evidence for `run`; callers treat
+        failure as non-fatal."""
+        self.require_lab_vm(name)
+        if not self.vbox.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        self.vbox.run("controlvm", name, "screenshotpng", str(dest))
+        self._log("screenshot", name=name, dest=str(dest))
+        return dest
+
+    def harden(self, name: str, mac: str | None, paravirt: str = "none",
                show_gaps: bool = True) -> dict:
         """Spoof common VirtualBox fingerprints (BIOS/DMI strings, disk model,
         MAC OUI, optionally the CPUID hypervisor-present bit) that malware
@@ -743,8 +1024,13 @@ class Lab:
         for command in plan:
             self.vbox.run(*command)
         self._log("harden", name=name, mac=chosen_mac, paravirt=paravirt)
-        print(f"Hardened {name} (spoofed MAC {chosen_mac}, DMI strings, disk model, "
-              f"paravirt provider={paravirt}).")
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would harden {name} (spoofed MAC {chosen_mac}, DMI "
+                  f"strings, disk model, paravirt provider={paravirt}); "
+                  "nothing was changed.")
+        else:
+            print(f"Hardened {name} (spoofed MAC {chosen_mac}, DMI strings, disk model, "
+                  f"paravirt provider={paravirt}).")
         if paravirt == "none":
             print("paravirtprovider=none also hides the CPUID hypervisor-present bit "
                   "and hypervisor vendor leaf (the single most-checked VM detection).")
@@ -783,7 +1069,8 @@ class Lab:
         self._log("vrde", name=name, enabled=enable, port=port if enable else None,
                    address=address if enable else None)
         if enable:
-            print(f"VRDE enabled on {name}: RDP to {address}:{port} once it's running "
+            verb = "DRY RUN: would enable VRDE on" if self.vbox.dry_run else "VRDE enabled on"
+            print(f"{verb} {name}: RDP to {address}:{port} once it's running "
                   f"(any RDP client -- mstsc.exe, Remmina, xfreerdp, Microsoft Remote Desktop).")
             if address not in {"127.0.0.1", "::1", "localhost"}:
                 print(f"NOTE: bound to {address}, not just this machine -- anyone who can reach "
@@ -792,7 +1079,8 @@ class Lab:
                       f"`VBoxManage modifyvm {name} --vrdeauthtype external` and a RADIUS/external "
                       f"auth library, or keep this on 127.0.0.1 and tunnel in over SSH instead.")
         else:
-            print(f"VRDE disabled on {name}.")
+            print(f"DRY RUN: would disable VRDE on {name}; nothing was changed."
+                  if self.vbox.dry_run else f"VRDE disabled on {name}.")
         return {"name": name, "enabled": enable, "port": port if enable else None,
                 "address": address if enable else None}
 
@@ -825,9 +1113,14 @@ class Lab:
         if out is None:
             timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             out = ROOT / "runs" / "memdumps" / f"{name}-{timestamp}.elf"
-        out.parent.mkdir(parents=True, exist_ok=True)
+        if not self.vbox.dry_run:
+            out.parent.mkdir(parents=True, exist_ok=True)
         self.vbox.run("debugvm", name, "dumpvmcore", f"--filename={out}")
         self._log("memdump", name=name, out=str(out))
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would write a memory dump of {name} to {out}; "
+                  "nothing was written.")
+            return {"name": name, "out": str(out)}
         print(f"Memory dump of {name} written to {out}")
         print("Analyze with Volatility 3 directly, or Volatility 2's `imagecopy` "
               "to convert to a raw image first.")
@@ -867,11 +1160,16 @@ class Lab:
         else:
             ssh.run(f"sudo systemctl {action} inetsim")
             state = action + "ed" if action == "start" else "stopped"
-        self._log("inetsim_control", inetsim_action=action, host=resolved_host, state=state)
-        print(f"INetSim on {resolved_host}: {state}")
+        if not dry_run:
+            self._log("inetsim_control", inetsim_action=action, host=resolved_host, state=state)
+        if dry_run:
+            print(f"DRY RUN: would run inetsim {action} on {resolved_host} over SSH; "
+                  "nothing was changed.")
+        else:
+            print(f"INetSim on {resolved_host}: {state}")
         return {"action": action, "host": resolved_host, "state": state}
 
-    def benchmark(self, name: str) -> dict:
+    def benchmark(self, name: str, yes: bool = False) -> dict:
         """P6 performance gate: time the VBoxManage round trip for the
         operations on the roadmap's list that this tool can honestly measure
         on its own (snapshot, restore, start/stop, report, disk growth).
@@ -883,8 +1181,24 @@ class Lab:
         back control -- not "the guest finished booting Windows", which
         this tool has no way to detect without a guest agent. Labelled
         as such in the result so it's never mistaken for more than it is.
+
+        Benchmarking restores a snapshot and power-cycles the VM, which
+        destroys any live guest session -- so it requires a powered-off
+        VM, or an explicit ``yes=True`` (``--yes``) acknowledging that.
+        The temporary snapshot has a unique name and is deleted in a
+        finally block, even when a benchmark step fails.
         """
         self.require_lab_vm(name)
+        if not self.vbox.dry_run and not yes:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            state = info.get("VMState", "unknown")
+            if state not in {"poweroff", "aborted"}:
+                raise LabError(
+                    f"benchmark restores a snapshot and power-cycles {name}, "
+                    f"destroying its live session, but it is not powered off "
+                    f"(state: {state}). Power it off first, or re-run with "
+                    "--yes to benchmark it anyway.")
         timings: dict[str, float] = {}
 
         def timed(label: str, *command: str) -> None:
@@ -892,17 +1206,37 @@ class Lab:
             self.vbox.run(*command)
             timings[label] = round(time.perf_counter() - start, 3)
 
-        timed("snapshot_take", "snapshot", name, "take", "bench-tmp",
-              "--description", "sandbox-lab benchmark (deleted automatically)")
-        timed("snapshot_restore", "snapshot", name, "restore", "bench-tmp")
-        timed("start_dispatch", "startvm", name, "--type", "headless")
-        timed("stop_dispatch", "controlvm", name, "poweroff")
-        timed("report_dispatch", "showvminfo", name, "--machinereadable")
-        timed("snapshot_delete", "snapshot", name, "delete", "bench-tmp")
+        # Unique per run: a fixed "bench-tmp" would collide with (or, on
+        # restore/delete, destroy) a snapshot a previous crashed run -- or
+        # the user -- left under that name.
+        temp_snapshot = (f"bench-tmp-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+                         f"-{uuid.uuid4().hex[:8]}")
+        snapshot_taken = False
+        steps_completed = False
+        try:
+            timed("snapshot_take", "snapshot", name, "take", temp_snapshot,
+                  "--description", "sandbox-lab benchmark (deleted automatically)")
+            snapshot_taken = True
+            timed("snapshot_restore", "snapshot", name, "restore", temp_snapshot)
+            timed("start_dispatch", "startvm", name, "--type", "headless")
+            timed("stop_dispatch", "controlvm", name, "poweroff")
+            timed("report_dispatch", "showvminfo", name, "--machinereadable")
+            steps_completed = True
+        finally:
+            if snapshot_taken:
+                # Delete even on failure. A delete failure while another
+                # exception is in flight must not mask the original error.
+                try:
+                    timed("snapshot_delete", "snapshot", name, "delete", temp_snapshot)
+                except Exception as delete_exc:  # noqa: BLE001
+                    if steps_completed:
+                        raise
+                    print(f"WARNING: could not delete benchmark temp snapshot "
+                          f"{temp_snapshot} on {name}: {delete_exc}",
+                          file=sys.stderr)
 
         disk_bytes = None
         if not self.vbox.dry_run:
-            snapshots_dir = ROOT / "runs"  # best-effort; real disk path varies by host config
             vm_dir_guess = Path.home() / "VirtualBox VMs" / name
             if vm_dir_guess.exists():
                 disk_bytes = sum(f.stat().st_size for f in vm_dir_guess.rglob("*") if f.is_file())
@@ -913,12 +1247,16 @@ class Lab:
             "note": "timings are VBoxManage command-dispatch latency, not guest-OS boot-complete time",
             "timings_seconds": timings,
             "disk_bytes": disk_bytes,
+            "temp_snapshot": temp_snapshot,
         }
         budgets = self.config.perf_budgets or {}
+        if not isinstance(budgets, dict):
+            budgets = {}
         failures = []
         for label, seconds in timings.items():
             budget = budgets.get(label)
-            if budget is not None and seconds > budget:
+            if (isinstance(budget, (int, float)) and not isinstance(budget, bool)
+                    and seconds > budget):
                 failures.append(f"{label}: {seconds}s > budget {budget}s")
         result["budget_failures"] = failures
         self._log("benchmark", name=name, timings=timings, budget_failures=failures)
@@ -927,6 +1265,38 @@ class Lab:
 
 def audit_log() -> audit.AuditLog:
     return audit.AuditLog(ROOT / "logs")
+
+
+def _audit_tail(limit: int) -> list[dict]:
+    """Last ``limit`` audit entries, defensively filtered.
+
+    ``--limit`` must be >= 1: 0/negative used to slice the log in
+    surprising ways (0 meant "everything"). Non-object JSON lines in the
+    log (hand-edited, truncated, another tool's output) are filtered out
+    instead of crashing status/dashboard/audit on ``entry.get``.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise LabError(f"--limit must be a positive integer (got {limit!r})")
+    entries = []
+    for entry in audit_log().tail(limit):
+        if not isinstance(entry, dict):
+            continue
+        entry = dict(entry)
+        for key in ("utc", "action"):
+            if key in entry and not isinstance(entry[key], str):
+                entry[key] = str(entry[key])
+        entries.append(entry)
+    return entries
+
+
+def _evidence_usage(config: LabConfig) -> tuple[int, float]:
+    """(run count, total MB) without creating the evidence directory --
+    read-only commands (status/dashboard/evidence-status, and every
+    --dry-run) must not mutate the filesystem just by looking."""
+    if not (ROOT / "evidence").exists():
+        return 0, 0.0
+    store = evidence_store(config)
+    return len(store.run_ids()), store.total_bytes() / (1024 * 1024)
 
 
 def evidence_store(config: LabConfig) -> evidence.EvidenceStore:
@@ -939,7 +1309,11 @@ def evidence_store(config: LabConfig) -> evidence.EvidenceStore:
     )
 
 
-def cmd_hash(config: LabConfig, file_path: Path, note: str) -> int:
+def cmd_hash(config: LabConfig, file_path: Path, note: str, dry_run: bool = False) -> int:
+    if dry_run:
+        print(f"DRY RUN: would hash {file_path} and record it in the evidence "
+              "store; nothing was recorded.")
+        return 0
     store = evidence_store(config)
     try:
         record = store.record_submission(file_path, note=note)
@@ -950,7 +1324,13 @@ def cmd_hash(config: LabConfig, file_path: Path, note: str) -> int:
     return 0
 
 
-def cmd_quarantine(file_path: Path, keep: bool, note: str) -> int:
+def cmd_quarantine(file_path: Path, keep: bool, note: str, dry_run: bool = False) -> int:
+    if dry_run:
+        action = "copy" if keep else "move"
+        print(f"DRY RUN: would {action} {file_path} into {ROOT / 'quarantine'} "
+              "(.vir rename, read-only, optional password-protected zip); "
+              "nothing was quarantined and the original is untouched.")
+        return 0
     try:
         record = evidence.quarantine_file(file_path, ROOT / "quarantine", keep_original=keep)
     except evidence.EvidenceError as exc:
@@ -968,32 +1348,115 @@ def cmd_quarantine(file_path: Path, keep: bool, note: str) -> int:
     return 0
 
 
-def cmd_stage_iso(staging_root: Path, source: Path, name: str | None) -> int:
+def _stage_sample_iso(source: Path, staging_root: Path,
+                      name: str | None) -> tuple[Path, str]:
+    """Build a genuine read-only ISO9660/Joliet image containing the
+    sample (under its original name, or `name` if given) plus a README
+    manifest with hashes, and place it in staging_root.
+
+    This replaces the old copy-the-raw-file staging: VirtualBox optical
+    drives require an ISO image medium and reject a raw .exe attached
+    as a DVD. Returns (iso_path, sample_name_inside_iso)."""
+    if not source.is_file():
+        raise LabError(f"No such file: {source}")
+    sample_name = Path(name).name if name else source.name
+    if not sample_name:
+        raise LabError("Staged sample name must not be empty")
+    staging_root = Path(staging_root)
+    if staging_root.is_symlink():
+        raise LabError(f"Refusing to stage into a symlinked directory: {staging_root}")
+    staging_root.mkdir(parents=True, exist_ok=True)
+    stem = Path(sample_name).stem or "sample"
+    iso_path = staging_root / f"{stem}.iso"
+    if iso_path.exists() or iso_path.is_symlink():
+        digest = evidence.sha256_file(source)[:8]
+        iso_path = staging_root / f"{stem}-{digest}.iso"
+        counter = 2
+        while iso_path.exists() or iso_path.is_symlink():
+            iso_path = staging_root / f"{stem}-{digest}-{counter}.iso"
+            counter += 1
     try:
-        dest = evidence.stage_iso_readonly(source, staging_root, name)
-    except evidence.EvidenceError as exc:
-        raise LabError(str(exc)) from exc
-    audit_log().log("stage_iso", dest=str(dest))
-    print(f"Staged (read-only): {dest}")
+        if sample_name == source.name:
+            iso9660_writer.build_sample_iso(source, iso_path)
+        else:
+            readme = (
+                "WickedVmSandbox sample disc\r\n"
+                f"Sample file: {sample_name}\r\n"
+                f"Original name: {source.name}\r\n"
+                f"Size: {source.stat().st_size} bytes\r\n"
+                f"SHA-256: {evidence.sha256_file(source)}\r\n"
+                "This disc is read-only. Copy the sample to the guest "
+                "desktop before running it.\r\n")
+            iso9660_writer.build_iso(
+                [(sample_name, source), ("README.TXT", readme.encode())],
+                iso_path)
+    except (iso9660_writer.IsoWriteError, OSError) as exc:
+        raise LabError(f"Could not build sample ISO: {exc}") from exc
+    try:
+        os.chmod(iso_path, 0o444)
+    except OSError:
+        pass  # read-only bit is defense-in-depth; ISO medium is read-only anyway
+    return iso_path, sample_name
+
+
+def cmd_stage_iso(staging_root: Path, source: Path, name: str | None,
+                  dry_run: bool = False) -> int:
+    if dry_run:
+        print(f"DRY RUN: would build a read-only ISO9660/Joliet image of "
+              f"{source} into {staging_root}"
+              + (f" with the sample named {name!r} inside" if name else "")
+              + "; nothing was staged.")
+        return 0
+    dest, sample_name = _stage_sample_iso(source, staging_root, name)
+    audit_log().log("stage_iso", dest=str(dest), sample_name=sample_name)
+    print(f"Staged ISO (read-only): {dest}")
+    print(f"  Sample inside the ISO: {sample_name} (+ README.TXT manifest)")
     return 0
 
 
-def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool, max_checks: int | None) -> int:
+def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool,
+              max_checks: int | None) -> int:
     """Poll loop around Lab.auto_panic_check -- see that method's docstring
     for exactly what 'stuck' does and does not mean. Ctrl+C exits cleanly
     without changing anything; this never raises on a transient VBoxManage
     error, it just reports and keeps polling."""
+    # Validate up front, before any polling: a non-lab name, a
+    # zero/negative interval (busy loop), or max_checks < 1 are usage
+    # errors with a clear message, not tracebacks or silent no-ops.
+    lab.require_lab_vm(name)
+    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not math.isfinite(interval) or interval <= 0):
+        raise LabError(f"--interval must be a positive number of seconds (got {interval!r})")
+    if max_checks is not None and (isinstance(max_checks, bool)
+                                   or not isinstance(max_checks, int)
+                                   or max_checks < 1):
+        raise LabError(f"--max-checks must be a positive integer (got {max_checks!r})")
+    if lab.vbox.dry_run:
+        print(f"DRY RUN: would watch {name} every {interval}s"
+              + (" with auto-panic ON (power off if it becomes 'stuck')"
+                 if auto_panic else " (reporting only)")
+              + "; nothing was polled or changed.")
+        return 0
     checks = 0
     print(f"Watching {name} every {interval}s" +
           (" (auto-panic ON: will power off if it becomes 'stuck')" if auto_panic else " (auto-panic off: reporting only)") +
           " -- Ctrl+C to stop.")
     try:
         while max_checks is None or checks < max_checks:
-            info = lab.auto_panic_check(name) if auto_panic else {
-                "name": name, "action": "ok",
-                "state": parse_machine_info(
-                    lab.vbox.run("showvminfo", name, "--machinereadable")).get("VMState", "unknown"),
-            }
+            if auto_panic:
+                info = lab.auto_panic_check(name)
+            else:
+                try:
+                    info = {
+                        "name": name, "action": "ok",
+                        "state": parse_machine_info(
+                            lab.vbox.run("showvminfo", name, "--machinereadable")
+                        ).get("VMState", "unknown"),
+                    }
+                except LabError as exc:
+                    # Transient VBoxManage error: report and keep polling,
+                    # exactly as the docstring promises.
+                    info = {"name": name, "action": "error", "detail": str(exc)}
             checks += 1
             timestamp = datetime.now().strftime("%H:%M:%S")
             if info["action"] == "powered-off":
@@ -1012,16 +1475,24 @@ def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool, max_chec
 
 
 def cmd_transfer_in(lab: "Lab", config: LabConfig, source: Path, vm_name: str,
-                     staging_root: Path, name: str | None, yes: bool, send_notify: bool) -> int:
+                     staging_root: Path, name: str | None, yes: bool, send_notify: bool,
+                     dry_run: bool = False) -> int:
     """The one and only host-to-VM path in this project -- and it stays
     one-way by construction (stage_iso_readonly/attach_iso never read
     anything back out of a guest; there is no VM-to-host channel at all,
     which is the actual anti-leak property, not something this command
     adds). What this command adds on top is a mandatory confirmation step
     and a notification, so a transfer never happens silently."""
+    lab.require_lab_vm(vm_name)
+    if dry_run and not source.is_file():
+        print(f"DRY RUN: would transfer {source} into {vm_name} (stage "
+              "read-only, attach as a read-only optical drive"
+              + (", send a notification" if send_notify else "")
+              + "); nothing was staged, attached, or sent. "
+              "(Source file does not exist yet, so no hash/size to show.)")
+        return 0
     if not source.is_file():
         raise LabError(f"No such file: {source}")
-    lab.require_lab_vm(vm_name)
     sha256 = evidence.sha256_file(source)
     size_bytes = source.stat().st_size
     dest_name = name or source.name
@@ -1032,6 +1503,12 @@ def cmd_transfer_in(lab: "Lab", config: LabConfig, source: Path, vm_name: str,
     print(f"  SHA-256:     {sha256}")
     print(f"  Destination: {vm_name} (attached as a read-only optical drive, named {dest_name!r})")
 
+    if dry_run:
+        print("DRY RUN: would stage the file read-only and attach it to the VM"
+              + (" and send a notification" if send_notify else "")
+              + "; nothing was staged, attached, or sent.")
+        return 0
+
     if not yes:
         try:
             answer = input("Proceed? [y/N] ").strip().lower()
@@ -1041,14 +1518,13 @@ def cmd_transfer_in(lab: "Lab", config: LabConfig, source: Path, vm_name: str,
             print(c_warn("Transfer cancelled -- nothing was staged or attached."))
             return 1
 
-    try:
-        dest = evidence.stage_iso_readonly(source, staging_root, name)
-    except evidence.EvidenceError as exc:
-        raise LabError(str(exc)) from exc
+    dest, sample_name = _stage_sample_iso(source, staging_root, name)
     lab.attach_iso(vm_name, dest)
     audit_log().log("transfer_in", vm_name=vm_name, source=str(source), dest=str(dest),
                      sha256=sha256, size_bytes=size_bytes)
-    print(c_ok(f"Transferred {dest_name!r} into {vm_name} ({sha256[:12]}...)."))
+    print(c_ok(f"Transferred {sample_name!r} into {vm_name} ({sha256[:12]}...) "
+               f"on read-only ISO {dest.name}. In the guest, open the DVD "
+               f"drive and copy {sample_name} to the desktop to test it."))
 
     if send_notify:
         if not config.notify_webhook_url:
@@ -1068,7 +1544,338 @@ def cmd_transfer_in(lab: "Lab", config: LabConfig, source: Path, vm_name: str,
     return 0
 
 
-def cmd_canary(config: LabConfig) -> int:
+def _collect_scanners(config: LabConfig, file_path: Path, digest: str, *,
+                      use_clamav: bool, use_vt: bool, use_mb: bool) -> dict:
+    """Run the configured/selected scanners. Every scanner slot is
+    always present in the result with an explicit status so the verdict
+    can distinguish 'examined and clean' from 'never looked'. Only the
+    SHA-256 ever leaves this machine (VT/MalwareBazaar), never bytes."""
+    scanners: dict = {}
+    if use_clamav:
+        try:
+            scanners["clamav"] = clamav_scan.scan_file(file_path)
+        except Exception as exc:  # scanner must never kill the report
+            scanners["clamav"] = {"available": False, "error": str(exc)}
+    else:
+        scanners["clamav"] = {"status": "skipped", "detail": "--no-clamav given"}
+    if use_vt:
+        if config.vt_api_key:
+            try:
+                scanners["virustotal"] = vt_lookup.lookup_hash(digest, config.vt_api_key)
+            except Exception as exc:
+                scanners["virustotal"] = {"configured": True, "error": str(exc)}
+        else:
+            scanners["virustotal"] = {"configured": False,
+                                      "detail": "vt_api_key not set in config.json"}
+    else:
+        scanners["virustotal"] = {"status": "skipped", "detail": "--no-vt-lookup given"}
+    if use_mb:
+        try:
+            scanners["malwarebazaar"] = malware_bazaar.lookup_hash(
+                digest, config.mb_auth_key)
+        except Exception as exc:
+            scanners["malwarebazaar"] = {"error": str(exc)}
+    else:
+        scanners["malwarebazaar"] = {"status": "skipped",
+                                     "detail": "pass --mb-lookup to check the hash against MalwareBazaar"}
+    return scanners
+
+
+def _analyze_file(config: LabConfig, file_path: Path, *, use_clamav: bool,
+                  use_vt: bool, use_mb: bool,
+                  yara_rules: Path | None = None) -> tuple[dict, dict, str]:
+    """Static triage + scanners for one file. Returns
+    (triage_result, scanners, sha256)."""
+    try:
+        result = triage.triage_file(file_path, yara_rules)
+        digest = evidence.sha256_file(file_path)
+    except (triage.TriageError, FileNotFoundError, OSError) as exc:
+        raise LabError(str(exc)) from exc
+    result["sha256"] = digest
+    scanners = _collect_scanners(config, file_path, digest,
+                                 use_clamav=use_clamav, use_vt=use_vt,
+                                 use_mb=use_mb)
+    return result, scanners, digest
+
+
+def _print_verdict(report: dict, bundle_dir: Path) -> None:
+    label = {"malicious": c_bad, "suspicious": c_warn,
+             "no_findings": c_ok, "unknown": c_warn}.get(
+                 report["verdict"], c_bold)
+    print(f"\nVerdict: {label(report['verdict'].upper())} "
+          f"(score {report['score']})")
+    for reason in report["reasons"]:
+        print(f"  - {reason}")
+    print(f"Report:  {bundle_dir / 'report.html'}")
+    print(f"         {bundle_dir / 'report.md'}")
+    print(f"         {bundle_dir / 'report.json'}")
+
+
+def cmd_check(config: LabConfig, file_path: Path, out_dir: Path | None,
+              use_clamav: bool, use_vt: bool, use_mb: bool,
+              yara_rules: Path | None = None, dry_run: bool = False) -> int:
+    """Malicious-findings verdict report for a file, no VM involved:
+    static triage + ClamAV (local) + VirusTotal/MalwareBazaar hash
+    lookups when configured/selected. Never executes the file."""
+    if dry_run:
+        print(f"DRY RUN: would statically triage {file_path}, run selected "
+              "scanners (hash-only lookups), and write a verdict report "
+              f"under {out_dir or ROOT / 'reports'}; nothing was scanned, "
+              "looked up, or written.")
+        return 0
+    if not file_path.is_file():
+        raise LabError(f"No such file: {file_path}")
+    triage_result, scanners, digest = _analyze_file(
+        config, file_path, use_clamav=use_clamav, use_vt=use_vt,
+        use_mb=use_mb, yara_rules=yara_rules)
+    report = verdict.build_verdict(
+        file_identity={"name": file_path.name,
+                       "size": file_path.stat().st_size, "sha256": digest},
+        triage=triage_result, scanners=scanners,
+        run_metadata={"mode": "check (no VM, file not executed)"})
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    bundle = out_dir or (ROOT / "reports" / f"check-{digest[:12]}-{stamp}")
+    verdict.write_report_bundle(report, bundle)
+    audit_log().log("check", sha256=digest, verdict=report["verdict"],
+                    score=report["score"], bundle=str(bundle))
+    _print_verdict(report, bundle)
+    return 0
+
+
+def cmd_pcap_summary(pcap_path: Path, as_json: bool,
+                     dry_run: bool = False) -> int:
+    if dry_run:
+        print(f"DRY RUN: would summarize packet capture {pcap_path}; "
+              "nothing was read or written.")
+        return 0
+    if not pcap_path.is_file():
+        raise LabError(f"No such file: {pcap_path}")
+    try:
+        summary = pcap_summary.summarize_pcap(pcap_path)
+    except (ValueError, OSError) as exc:
+        raise LabError(str(exc)) from exc
+    if as_json:
+        print(json.dumps(summary, indent=2, default=str))
+    else:
+        print(pcap_summary.format_summary_text(summary))
+    return 0
+
+
+def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
+    """One-command sandbox test run: triage + scanners, clone a clean
+    lab VM, harden it, attach the sample on a read-only ISO, boot it,
+    capture traffic while the user tests the file inside the guest,
+    then stop, summarize the capture, restore/destroy/keep the VM,
+    and write an evidence bundle with the verdict report.
+
+    The sample is never executed on the host and never auto-executed
+    in the guest: the user runs it from the guest DVD drive. Any
+    failure cleans up (capture/VM stopped) and still writes a partial
+    report saying what failed."""
+    file_path: Path = args.file_path
+    timeout = args.timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 0:
+        raise LabError("--timeout must be a non-negative integer number of "
+                       "seconds (0 = wait for Enter)")
+    vm_name = args.name or (
+        f"{config.vm_prefix}run-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    if not vm_name.startswith(config.vm_prefix):
+        vm_name = config.vm_prefix + vm_name
+    lab.require_lab_vm(vm_name)
+    if args.dry_run:
+        print("DRY RUN: would run this sandbox test plan; nothing was "
+              "scanned, created, attached, started, or written:")
+        for step in (
+                f"1. Statically triage {file_path} + run selected scanners",
+                f"2. Clone a clean lab VM named {vm_name}"
+                + (f" from base image {args.os!r}" if args.os else ""),
+                "3. Harden the VM (spoofed fingerprints)" if not args.no_harden
+                else "3. Skip hardening (--no-harden)",
+                "4. Build a read-only ISO of the sample and attach it as "
+                "the guest DVD drive",
+                f"5. Start the VM ({'headless' if args.headless else 'GUI'})"
+                + ("" if args.no_capture else " and start packet capture"),
+                f"6. Wait while you test the file in the guest "
+                f"({'until Enter' if timeout == 0 else f'up to {timeout}s, Enter finishes early'})",
+                "7. Screenshot, stop capture, power off the VM",
+                "8. " + ("Destroy the VM (--destroy)" if args.destroy else
+                         "Keep the VM (--keep-vm)" if args.keep_vm else
+                         "Restore the clean snapshot if the clone has one, "
+                         "otherwise stop and keep the VM"),
+                "9. Summarize the capture and write the evidence bundle "
+                "(report.json/html/md) with the verdict"):
+            print(f"  {step}")
+        return 0
+    if not file_path.is_file():
+        raise LabError(f"No such file: {file_path}")
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    triage_result: dict = {}
+    scanners: dict = {}
+    digest = ""
+    bundle: Path | None = args.out
+    pcap_path: Path | None = None
+    capture_on = False
+    vm_created = False
+    vm_started = False
+    error: str | None = None
+    cleanup_notes: list[str] = []
+    try:
+        print(c_bold(f"[1/6] Checking {file_path.name} before it goes near a VM..."))
+        triage_result, scanners, digest = _analyze_file(
+            config, file_path, use_clamav=not args.no_clamav,
+            use_vt=not args.no_vt_lookup, use_mb=args.mb_lookup,
+            yara_rules=args.yara_rules)
+        pre = verdict.build_verdict(
+            file_identity={"name": file_path.name,
+                           "size": file_path.stat().st_size, "sha256": digest},
+            triage=triage_result, scanners=scanners)
+        print(f"  Pre-flight verdict: {pre['verdict']} (score {pre['score']})"
+              " -- it still only ever runs inside the VM.")
+        if bundle is None:
+            bundle = ROOT / "reports" / f"run-{stamp}-{digest[:8]}"
+        bundle.mkdir(parents=True, exist_ok=True)
+
+        print(c_bold(f"[2/6] Creating clean lab VM {vm_name}..."))
+        create_args = argparse.Namespace(
+            name=vm_name, name_pos=None, os=args.os, base_vm=None,
+            snapshot=None, cpus=None, memory_mb=None, network=args.network,
+            purpose="analysis",
+            i_understand_the_risk=bool(args.i_understand_the_risk))
+        lab.create(create_args)
+        vm_created = True
+        if not args.no_harden:
+            print(c_bold("[3/6] Hardening VM fingerprints..."))
+            lab.harden(vm_name, None, paravirt="none", show_gaps=False)
+        print(c_bold("[4/6] Building sample ISO and attaching it as the DVD drive..."))
+        iso_path, sample_name = _stage_sample_iso(
+            file_path, ROOT / "staging", None)
+        lab.attach_iso(vm_name, iso_path)
+
+        print(c_bold(f"[5/6] Starting {vm_name} "
+                     f"({'headless' if args.headless else 'GUI'})..."))
+        lab.start(vm_name, gui=not args.headless)
+        vm_started = True
+        if not args.no_capture:
+            pcap_path = bundle / "capture.pcap"
+            try:
+                lab.capture_start(vm_name, 1, pcap_path)
+                capture_on = True
+            except LabError as exc:
+                cleanup_notes.append(f"packet capture could not start: {exc}")
+                print(c_warn(f"  WARNING: capture did not start ({exc}); "
+                             "continuing without it."))
+        print(c_bold("\nVM is up. To test the file:"))
+        print(f"  In the guest, open the DVD drive, copy {sample_name!r} "
+              "to the desktop, and run/test it there.")
+        print("  It cannot reach your host files; the disc is read-only "
+              "and nothing comes back out.")
+        if timeout == 0:
+            print("  Press Enter here when you are done testing.")
+        else:
+            print(f"  Press Enter when done, or it auto-stops in {timeout}s.")
+        _wait_for_user(timeout)
+    except KeyboardInterrupt:
+        error = "interrupted by user (Ctrl+C)"
+        print(c_warn("\nInterrupted -- cleaning up and writing the report."))
+    except (LabError, OSError) as exc:
+        error = str(exc)
+    finally:
+        print(c_bold("[6/6] Stopping VM and building the report..."))
+        if vm_started:
+            if bundle is not None:
+                try:
+                    lab.screenshot(vm_name, bundle / "screenshot.png")
+                except LabError as exc:
+                    cleanup_notes.append(f"screenshot failed: {exc}")
+            if capture_on:
+                try:
+                    lab.capture_stop(vm_name, 1)
+                except LabError as exc:
+                    cleanup_notes.append(f"capture-stop failed: {exc}")
+                capture_on = False
+            try:
+                lab.stop(vm_name, hard=True)
+            except LabError as exc:
+                cleanup_notes.append(f"VM power-off failed: {exc}")
+        disposition = "not created"
+        if vm_created:
+            if args.destroy:
+                try:
+                    lab.destroy(vm_name, confirmed=True)
+                    disposition = "destroyed"
+                except LabError as exc:
+                    disposition = f"kept (destroy failed: {exc})"
+            elif args.keep_vm:
+                disposition = "stopped and kept (--keep-vm)"
+            else:
+                try:
+                    lab.restore(vm_name, "clean")
+                    disposition = "restored to clean snapshot and kept stopped"
+                except LabError:
+                    disposition = ("stopped and kept (clone has no 'clean' "
+                                   "snapshot to restore; destroy it with "
+                                   f"`lab.py destroy {vm_name} --yes` when done)")
+        network = None
+        if pcap_path is not None and pcap_path.is_file() and pcap_path.stat().st_size:
+            try:
+                network = pcap_summary.summarize_pcap(pcap_path)
+            except (ValueError, OSError) as exc:
+                cleanup_notes.append(f"capture summary failed: {exc}")
+        if bundle is None:
+            bundle = ROOT / "reports" / f"run-{stamp}-failed"
+        bundle.mkdir(parents=True, exist_ok=True)
+        report = verdict.build_verdict(
+            file_identity={"name": file_path.name,
+                           "size": file_path.stat().st_size
+                           if file_path.is_file() else None,
+                           "sha256": digest or None},
+            triage=triage_result or None, scanners=scanners or None,
+            pcap_summary=network,
+            run_metadata={"mode": "run (tested inside VM)", "vm": vm_name,
+                          "vm_disposition": disposition,
+                          "error": error, "cleanup_notes": cleanup_notes,
+                          "capture": str(pcap_path) if pcap_path else None})
+        verdict.write_report_bundle(report, bundle)
+        audit_log().log("run", vm=vm_name, sha256=digest or None,
+                        verdict=report["verdict"], score=report["score"],
+                        bundle=str(bundle), error=error)
+        print(f"  VM: {vm_name} -- {disposition}")
+        for note in cleanup_notes:
+            print(c_warn(f"  NOTE: {note}"))
+        _print_verdict(report, bundle)
+    if error:
+        print(f"ERROR: run did not complete: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _wait_for_user(timeout: int) -> None:
+    """Wait for Enter (early finish) or `timeout` seconds. timeout=0
+    waits for Enter only. Non-interactive stdin just sleeps."""
+    if not sys.stdin.isatty():
+        if timeout:
+            time.sleep(timeout)
+        return
+    import threading
+    done = threading.Event()
+
+    def _reader() -> None:
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        done.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    done.wait(timeout if timeout else None)
+
+
+def cmd_canary(config: LabConfig, dry_run: bool = False) -> int:
+    if dry_run:
+        print("DRY RUN: would run the evidence-pipeline canary (writes a "
+              "canary run into the evidence store); nothing was written.")
+        return 0
     store = evidence_store(config)
     record = evidence.run_canary(store)
     audit_log().log("canary", run_id=record["run_id"], passed=record["canary_passed"])
@@ -1081,10 +1888,14 @@ def cmd_canary(config: LabConfig) -> int:
 
 
 def cmd_evidence_status(config: LabConfig) -> int:
-    store = evidence_store(config)
-    run_ids = store.run_ids()
-    total = store.total_bytes()
-    print(f"Evidence root: {store.config.root}")
+    # Read-only: don't create evidence/ just to report that it's empty.
+    if (ROOT / "evidence").exists():
+        store = evidence_store(config)
+        run_ids = store.run_ids()
+        total = store.total_bytes()
+    else:
+        run_ids, total = [], 0
+    print(f"Evidence root: {ROOT / 'evidence'}")
     print(f"Runs: {len(run_ids)} / {config.evidence_max_runs}")
     print(f"Total bytes: {total} / {config.evidence_max_total_mb * 1024 * 1024}")
     for run_id in run_ids[-10:]:
@@ -1152,7 +1963,13 @@ def _submission_options(args: argparse.Namespace) -> cape_client.SubmissionOptio
     )
 
 
-def cmd_cape_submit(config: LabConfig, file_path: Path, note: str, args: argparse.Namespace) -> int:
+def cmd_cape_submit(config: LabConfig, file_path: Path, note: str,
+                    args: argparse.Namespace, dry_run: bool = False) -> int:
+    if dry_run:
+        host = config.cape_base_url or "(cape_base_url not configured)"
+        print(f"DRY RUN: would submit {file_path} to the CAPEv2 host at {host} "
+              "for detonation and record the task locally; nothing was submitted.")
+        return 0
     try:
         record = cape_client.submit_sample(
             cape_config(config), file_path, note=note, submission=_submission_options(args)
@@ -1166,7 +1983,13 @@ def cmd_cape_submit(config: LabConfig, file_path: Path, note: str, args: argpars
     return 0
 
 
-def cmd_cape_submit_url(config: LabConfig, url: str, note: str, args: argparse.Namespace) -> int:
+def cmd_cape_submit_url(config: LabConfig, url: str, note: str,
+                        args: argparse.Namespace, dry_run: bool = False) -> int:
+    if dry_run:
+        host = config.cape_base_url or "(cape_base_url not configured)"
+        print(f"DRY RUN: would submit URL {url} to the CAPEv2 host at {host} "
+              "for detonation and record the task locally; nothing was submitted.")
+        return 0
     try:
         record = cape_client.submit_url(
             cape_config(config), url, note=note, submission=_submission_options(args)
@@ -1180,23 +2003,40 @@ def cmd_cape_submit_url(config: LabConfig, url: str, note: str, args: argparse.N
     return 0
 
 
-def cmd_cape_status(config: LabConfig, task_id: int) -> int:
+def cmd_cape_status(config: LabConfig, task_id: int, dry_run: bool = False) -> int:
+    if dry_run:
+        print(f"DRY RUN: would poll CAPE task {task_id} status and update its "
+              "local record; nothing was polled or written.")
+        return 0
     try:
         status = cape_client.get_status(cape_config(config), task_id)
     except cape_client.CapeError as exc:
         raise LabError(str(exc)) from exc
-    path = _cape_tasks_dir() / f"{task_id}.json"
+    path = ROOT / "cape_tasks" / f"{task_id}.json"
     if path.exists():
-        record = json.loads(path.read_text(encoding="utf-8"))
-        record["status"] = status["status"]
-        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"WARNING: local CAPE task record {path} is malformed ({exc}); "
+                  "leaving it untouched.", file=sys.stderr)
+            record = None
+        if isinstance(record, dict):
+            record["status"] = status["status"]
+            path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        elif record is not None:
+            print(f"WARNING: local CAPE task record {path} is not a JSON object; "
+                  "leaving it untouched.", file=sys.stderr)
     audit_log().log("cape_status", task_id=task_id, status=status["status"])
     print(json.dumps(status, indent=2))
     return 0
 
 
-def cmd_cape_report(config: LabConfig, task_id: int) -> int:
+def cmd_cape_report(config: LabConfig, task_id: int, dry_run: bool = False) -> int:
     dest = ROOT / "reports" / f"cape-{task_id}.json"
+    if dry_run:
+        print(f"DRY RUN: would fetch the CAPE report for task {task_id} into "
+              f"{dest}; nothing was fetched or written.")
+        return 0
     try:
         cape_client.get_report(cape_config(config), task_id, dest)
     except cape_client.CapeError as exc:
@@ -1207,16 +2047,29 @@ def cmd_cape_report(config: LabConfig, task_id: int) -> int:
 
 
 def cmd_cape_list() -> int:
-    tasks_dir = _cape_tasks_dir()
-    records = sorted(tasks_dir.glob("*.json"))
+    # Read-only: never create cape_tasks/ just to list it, and a malformed
+    # local record is skipped-and-reported, not a crash.
+    tasks_dir = ROOT / "cape_tasks"
+    records = sorted(tasks_dir.glob("*.json")) if tasks_dir.exists() else []
     if not records:
         print("No local CAPE task records yet.")
         return 0
     for path in records:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"WARNING: skipping malformed CAPE task record {path}: {exc}",
+                  file=sys.stderr)
+            continue
+        if not isinstance(record, dict):
+            print(f"WARNING: skipping malformed CAPE task record {path}: "
+                  "not a JSON object", file=sys.stderr)
+            continue
         subject = record.get("url") or record.get("original_name", "unknown")
-        fingerprint = record["sha256"][:12] if record.get("sha256") else "(url)"
-        print(f"{record['task_id']}\t{record.get('status', 'unknown')}\t{fingerprint}\t{subject}")
+        sha = record.get("sha256")
+        fingerprint = sha[:12] if isinstance(sha, str) and sha else "(url)"
+        print(f"{record.get('task_id', path.stem)}\t{record.get('status', 'unknown')}"
+              f"\t{fingerprint}\t{subject}")
     return 0
 
 
@@ -1264,22 +2117,27 @@ def cmd_status(config: LabConfig) -> int:
                        else c_warn("not found") + c_dim(" -- triage skips YARA scans")))
 
     try:
-        store = evidence_store(config)
-        runs = store.run_ids()
-        mb = store.total_bytes() / (1024 * 1024)
-        print(_status_row("Evidence store", f"{len(runs)}/{config.evidence_max_runs} runs, "
+        run_count, mb = _evidence_usage(config)
+        print(_status_row("Evidence store", f"{run_count}/{config.evidence_max_runs} runs, "
                                              f"{mb:.1f}/{config.evidence_max_total_mb} MB"))
     except evidence.EvidenceError as exc:
         print(_status_row("Evidence store", c_bad(f"error reading it ({exc})")))
 
-    cape_tasks = list(_cape_tasks_dir().glob("*.json"))
+    cape_dir = ROOT / "cape_tasks"
+    cape_tasks = list(cape_dir.glob("*.json")) if cape_dir.exists() else []
     print(_status_row("Local CAPE tasks", str(len(cape_tasks))))
 
-    runs_dir = ROOT / "runs"
-    vm_count = len(list(runs_dir.glob("*.json"))) if runs_dir.exists() else 0
-    print(_status_row("Lab VMs created", str(vm_count)))
+    # Only this lab's VM manifests count -- runs/ also holds
+    # benchmark-*.json results, which are not VMs. Malformed manifests are
+    # reported, not counted and not fatal.
+    entries, problems = Lab(config, VBox("VBoxManage", dry_run=True)).manifest_scan()
+    print(_status_row("Lab VMs created", str(len(entries))))
+    if problems:
+        print(_status_row("Malformed manifests",
+                          c_warn(f"{len(problems)} skipped: "
+                                 + ", ".join(pr["path"].name for pr in problems))))
 
-    recent = audit_log().tail(5)
+    recent = _audit_tail(5)
     print()
     print(c_label(f"Recent activity") + c_dim(f" (last {len(recent)})"))
     print(c_dim("-" * 46))
@@ -1321,13 +2179,12 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
     evidence_runs = evidence_mb = 0.0
     evidence_runs_quota, evidence_mb_quota = config.evidence_max_runs, config.evidence_max_total_mb
     try:
-        store = evidence_store(config)
-        evidence_runs = len(store.run_ids())
-        evidence_mb = store.total_bytes() / (1024 * 1024)
+        evidence_runs, evidence_mb = _evidence_usage(config)
     except evidence.EvidenceError:
         pass
 
     vms: list[dict] = []
+    manifest_warnings: list[str] = []
     runs_dir = ROOT / "runs"
     if runs_dir.exists():
         live_states: dict[str, str] = {}
@@ -1354,12 +2211,45 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
                 isolation_lookup[entry["name"]] = entry.get("concerns") or []
         except LabError:
             pass
-        for path in sorted(runs_dir.glob(f"{config.vm_prefix}*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            name = data.get("name", path.stem)
+        # Malformed manifests are skipped and reported in
+        # manifest_warnings; field-level type problems are sanitized so
+        # the HTML renderer only ever sees the shapes it expects.
+        lab = Lab(config, VBox("VBoxManage", dry_run=True))
+        entries, problems = lab.manifest_scan()
+        for problem in problems:
+            manifest_warnings.append(
+                f"{problem['path'].name}: {problem['error']}")
+        for entry in entries:
+            data = dict(entry["data"])
+            name = entry["name"]
+            if "name" in data and not isinstance(data["name"], str):
+                manifest_warnings.append(f"{entry['path'].name}: 'name' is not a string")
+            channels = data.get("data_channels", {})
+            if not isinstance(channels, dict):
+                manifest_warnings.append(
+                    f"{entry['path'].name}: 'data_channels' is not an object")
+                channels = {}
+            profile_name = data.get("network_profile")
+            if profile_name is not None and not isinstance(profile_name, str):
+                manifest_warnings.append(
+                    f"{entry['path'].name}: 'network_profile' is not a string")
+                profile_name = None
+            created = data.get("created_utc")
+            if created is not None and not isinstance(created, str):
+                manifest_warnings.append(
+                    f"{entry['path'].name}: 'created_utc' is not a string")
+                created = None
+            purpose = data.get("purpose", "analysis")
+            if not isinstance(purpose, str):
+                manifest_warnings.append(f"{entry['path'].name}: 'purpose' is not a string")
+                purpose = "unknown"
+            data.update({
+                "name": name,
+                "data_channels": channels,
+                "network_profile": profile_name,
+                "created_utc": created,
+                "purpose": purpose,
+            })
             vms.append({
                 **data,
                 "name": name,
@@ -1390,18 +2280,25 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
             {"name": p.name, "risk": p.risk, "requires_capture": p.requires_capture, "description": p.description}
             for p in network_profiles.PROFILES.values()
         ],
-        "recent_activity": audit_log().tail(15),
+        "recent_activity": _audit_tail(15),
+        "manifest_warnings": manifest_warnings,
     }
 
 
-def cmd_dashboard(config: LabConfig, out_path: Path | None, open_browser: bool) -> int:
+def cmd_dashboard(config: LabConfig, out_path: Path | None, open_browser: bool,
+                  dry_run: bool = False) -> int:
     """Render the status dashboard as a self-contained HTML file. Works
     without VirtualBox installed (live VM state just shows "unknown")
     since it's often useful to check the lab's config/evidence/audit state
     from a machine that doesn't have VBoxManage at all."""
+    target = out_path or (ROOT / "dashboard.html")
+    if dry_run:
+        print(f"DRY RUN: would render the status dashboard to {target}"
+              + (" and open it in a browser" if open_browser else "")
+              + "; nothing was written or opened.")
+        return 0
     data = gather_dashboard_data(config)
     html_text = dashboard_html.render_dashboard(data)
-    target = out_path or (ROOT / "dashboard.html")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(html_text, encoding="utf-8")
     print(c_ok(f"Wrote {target}"))
@@ -1412,11 +2309,16 @@ def cmd_dashboard(config: LabConfig, out_path: Path | None, open_browser: bool) 
     return 0
 
 
-def cmd_menu() -> int:
+def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
     """Interactive, categorized menu -- browse what's available instead of
-    memorizing ~25 subcommands and their flags. Delegates every choice back
+    memorizing every subcommand and its flags. Delegates every choice back
     to main() so the menu can never drift out of sync with real behavior."""
     categories: list[tuple[str, list[tuple[str, str, list[str]]]]] = [
+        ("Test a file (start here)", [
+            ("check", "Malicious-findings verdict report, no VM (never executes it)", ["file_path"]),
+            ("run", "Test it in a clean VM + capture + verdict report bundle", ["file_path"]),
+            ("pcap-summary", "Summarize a packet capture (DNS/HTTP/TLS/flows)", ["pcap_path"]),
+        ]),
         ("Review", [
             ("status", "One-screen dashboard of this lab's state", []),
             ("dashboard", "Render a browser-viewable HTML status dashboard", []),
@@ -1452,8 +2354,8 @@ def cmd_menu() -> int:
             ("hash", "Hash a file without executing it", ["file_path"]),
             ("quarantine", "Pull a suspicious file out of circulation (.vir + read-only + zip)", ["file_path"]),
             ("triage", "Static triage: type, entropy, URLs/IPs, PE overview, hashes", ["file_path"]),
-            ("stage-iso", "Stage a file read-only for attaching to a VM", ["source"]),
-            ("attach-iso", "Attach a staged file to a VM's optical drive", ["name", "iso_path"]),
+            ("stage-iso", "Build a read-only ISO of a file for attaching to a VM", ["source"]),
+            ("attach-iso", "Attach a staged ISO to a VM's optical drive", ["name", "iso_path"]),
             ("transfer-in", "Consent-gated host->VM transfer: confirm, stage, attach, notify", ["source", "vm_name"]),
             ("canary", "Run the harmless evidence-pipeline smoke test", []),
             ("evidence-status", "Show evidence store usage", []),
@@ -1469,7 +2371,7 @@ def cmd_menu() -> int:
         ]),
     ]
 
-    dry_run_mode = False
+    dry_run_mode = dry_run
     first_time_through = True
     while True:
         flat: list[str] = []
@@ -1499,10 +2401,17 @@ def cmd_menu() -> int:
             dry_run_mode = not dry_run_mode
             continue
         try:
-            selected = flat[int(choice) - 1]
-        except (ValueError, IndexError):
+            number = int(choice)
+        except ValueError:
             print("Not a valid choice.")
             continue
+        # Explicit range check: a negative number must not wrap around
+        # through Python's negative indexing and dispatch a command from
+        # the end of the list (e.g. -1 used to select the last entry).
+        if not 1 <= number <= len(flat):
+            print("Not a valid choice.")
+            continue
+        selected = flat[number - 1]
 
         positional: list[str] = []
         for _, items in categories:
@@ -1516,8 +2425,22 @@ def cmd_menu() -> int:
             for arg_name in positional:
                 value = input(f"  {arg_name}: ").strip()
                 argv.append(value)
+            if selected == "destroy":
+                # Destroy is permanent: the menu must confirm explicitly
+                # and only then dispatch with --yes. Anything other than
+                # an affirmative answer cancels without dispatching.
+                vm_name = argv[-1] if len(argv) > 1 else ""
+                answer = input(
+                    f"  Permanently destroy {vm_name!r}? This cannot be "
+                    "undone. Type 'yes' to confirm: ").strip().lower()
+                if answer not in {"y", "yes"}:
+                    print("Destroy cancelled -- nothing was changed.")
+                    continue
+                argv.append("--yes")
         except EOFError:
             continue
+        if config_path is not None:
+            argv += ["--config", str(config_path)]
 
         print()
         try:
@@ -1542,6 +2465,8 @@ def cmd_network_profiles() -> int:
 
 def cmd_base_images(config: LabConfig) -> int:
     images = config.base_images or {}
+    if not isinstance(images, dict):
+        raise LabError("base_images in config must be an object")
     if not images:
         print("No named base images configured. Add some to config.json, e.g.:")
         print(json.dumps({
@@ -1555,13 +2480,26 @@ def cmd_base_images(config: LabConfig) -> int:
               f"base_snapshot={config.base_snapshot!r}.")
         return 0
     print(f"{len(images)} named base image(s) in config.json:")
-    for os_name, image in sorted(images.items()):
+    for os_name, image in sorted(images.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(image, dict):
+            print(f"  --os {os_name:<10} -> (malformed base_images entry: {image!r})")
+            continue
         print(f"  --os {os_name:<10} -> {image.get('base_vm')} @ {image.get('base_snapshot')}")
     return 0
 
 
 def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
-                check_vt: bool, check_mb: bool, check_clamav: bool) -> int:
+                check_vt: bool, check_mb: bool, check_clamav: bool,
+                dry_run: bool = False) -> int:
+    if dry_run:
+        extras = [name for name, wanted in (("VirusTotal lookup", check_vt),
+                                            ("MalwareBazaar lookup", check_mb),
+                                            ("ClamAV scan", check_clamav)) if wanted]
+        print(f"DRY RUN: would statically triage {file_path}"
+              + (f" with {', '.join(extras)}" if extras else "")
+              + f" and write a report under {ROOT / 'reports'}; "
+              "nothing was scanned, looked up, or written.")
+        return 0
     try:
         result = triage.triage_file(file_path, yara_rules)
         digest = evidence.sha256_file(file_path)
@@ -1597,7 +2535,17 @@ def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
 
 
 def cmd_cape_summary(config: LabConfig, task_id: int, make_html: bool,
-                      export_iocs: bool, send_notify: bool) -> int:
+                      export_iocs: bool, send_notify: bool,
+                      dry_run: bool = False) -> int:
+    if dry_run:
+        extras = [name for name, wanted in (("HTML summary", make_html),
+                                            ("IOC export", export_iocs),
+                                            ("notification", send_notify)) if wanted]
+        print(f"DRY RUN: would summarize the fetched CAPE report for task "
+              f"{task_id} into {ROOT / 'reports' / f'cape-{task_id}-summary.json'}"
+              + (f" plus {', '.join(extras)}" if extras else "")
+              + "; nothing was written or sent.")
+        return 0
     report_path = ROOT / "reports" / f"cape-{task_id}.json"
     if not report_path.exists():
         raise LabError(f"No fetched report for task {task_id}; run `cape-report {task_id}` first")
@@ -1647,11 +2595,96 @@ def cmd_cape_summary(config: LabConfig, task_id: int, make_html: bool,
     return 0
 
 
+def cmd_gc(lab: "Lab", config: LabConfig, days: int | None, yes: bool,
+           dry_run: bool = False) -> int:
+    """Retention GC.
+
+    Listing (no --yes) only reads manifests and never touches VirtualBox.
+    With --yes it destroys stale VMs *and* cleans orphan manifests (the
+    VM was deleted by hand in VirtualBox, so destroy() would fail on it
+    forever and the manifest would never go away). Any skipped/failed
+    item -- a destroy that failed, an orphan that could not be removed, a
+    malformed manifest that could not be processed -- makes the exit
+    code non-zero. --dry-run mutates nothing and says what it would do;
+    it cannot enumerate VMs, so orphan cleanup is described, not listed.
+    """
+    if days is not None and (isinstance(days, bool) or not isinstance(days, int)
+                             or days < 0):
+        raise LabError(f"--days must be a non-negative integer (got {days!r})")
+    threshold = days if days is not None else config.stale_vm_days
+    stale, problems = lab.stale_vms_with_problems(days)
+
+    if dry_run:
+        if yes:
+            print(f"DRY RUN: would destroy {len(stale)} lab VM(s) older than "
+                  f"{threshold} days"
+                  + (": " + ", ".join(e["name"] for e in stale) if stale else "")
+                  + ", and would remove orphan manifests for VMs that no "
+                  "longer exist in VirtualBox (cannot enumerate VMs in "
+                  "dry-run, so orphans are not listed); nothing was changed.")
+        else:
+            print(f"DRY RUN: would list lab VMs older than {threshold} days "
+                  f"({len(stale)} stale"
+                  + (": " + ", ".join(e["name"] for e in stale) if stale else "")
+                  + "); nothing was changed.")
+        return 0
+
+    if not yes:
+        if not stale:
+            print(f"No lab VMs older than {threshold} days.")
+            return 0
+        print(f"{len(stale)} lab VM(s) older than {threshold} days:")
+        for entry in stale:
+            print(f"  {entry['name']}\t{entry['age_days']}d old\tcreated {entry['created_utc']}")
+        print("Re-run with --yes to destroy these. Nothing was changed.")
+        return 0
+
+    failures = 0
+    if problems:
+        # Malformed manifests could not be processed at all: that is a
+        # partial failure, reported above by stale_vms_with_problems.
+        failures += len(problems)
+        print(f"  {len(problems)} malformed manifest(s) skipped (see warnings above).",
+              file=sys.stderr)
+
+    existing = set(lab.vm_names())
+    entries, _scan_problems = lab.manifest_scan()
+    stale_names = {entry["name"] for entry in stale}
+    for entry in entries:
+        if entry["name"] in existing or entry["path"].stem in existing:
+            continue
+        # Orphan: manifest with no registered VM behind it.
+        try:
+            entry["path"].unlink()
+            print(f"  removed orphan manifest {entry['path'].name} "
+                  f"(VM {entry['name']} no longer exists in VirtualBox)")
+            stale_names.discard(entry["name"])
+        except OSError as exc:
+            failures += 1
+            print(f"  failed to remove orphan manifest {entry['path']}: {exc}",
+                  file=sys.stderr)
+
+    remaining = [entry for entry in stale if entry["name"] in stale_names]
+    if remaining:
+        print(f"Destroying {len(remaining)} lab VM(s) older than {threshold} days:")
+    elif not stale:
+        print(f"No lab VMs older than {threshold} days.")
+    for entry in remaining:
+        try:
+            lab.destroy(entry["name"], confirmed=True)
+        except LabError as exc:
+            failures += 1
+            print(f"  skipped {entry['name']}: {exc}", file=sys.stderr)
+    return 2 if failures else 0
+
+
+
 def doctor(config: LabConfig, vbox: VBox) -> int:
     print(f"Python: {sys.version.split()[0]}")
     print(f"VBoxManage: {vbox.executable}")
     if vbox.dry_run:
-        print("Dry run: no hypervisor checks executed")
+        print("DRY RUN: would check VBoxManage and the base VM; "
+              "no hypervisor checks executed and nothing was changed.")
         return 0
     print(vbox.run("--version").strip())
     lab = Lab(config, vbox)
@@ -1674,9 +2707,20 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
     return 0 if config.base_vm in names else 2
 
 
-def cmd_setup(vt_key: str | None, skip_prompt: bool) -> int:
+def cmd_setup(vt_key: str | None, skip_prompt: bool,
+              config_path: Path | None = None, dry_run: bool = False) -> int:
     """Guided, idempotent first-run setup. Safe to re-run any time: it never
-    overwrites an existing config.json, only ever fills in what's missing."""
+    overwrites an existing config, only ever fills in what's missing.
+    Honors --config: the named file is the one created/updated."""
+    config_path = Path(config_path) if config_path is not None else ROOT / "config.json"
+    if dry_run:
+        print(f"DRY RUN: would check for VBoxManage, create {config_path} from "
+              "config.example.json if missing"
+              + (", save the VirusTotal API key into it" if vt_key else "")
+              + ", and create the runtime directories (runs/, logs/, "
+              "evidence/, cape_tasks/, staging/, reports/, captures/, "
+              "quarantine/); nothing was created or changed.")
+        return 0
     print(c_bold("sandbox-lab setup"))
     print()
 
@@ -1688,25 +2732,28 @@ def cmd_setup(vt_key: str | None, skip_prompt: bool) -> int:
         print("    Install VirtualBox: https://www.virtualbox.org/wiki/Downloads")
         print('    If it\'s installed somewhere not on PATH, set "vboxmanage": "<full path>" in config.json.')
 
-    config_path = ROOT / "config.json"
     example_path = ROOT / "config.example.json"
     if config_path.exists():
-        print(c_ok("[ok] config.json already exists -- leaving it as-is."))
+        print(c_ok(f"[ok] {config_path} already exists -- leaving it as-is."))
     elif example_path.exists():
+        config_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(example_path, config_path)
-        print(c_ok("[ok] Created config.json from config.example.json."))
+        print(c_ok(f"[ok] Created config.json at {config_path} from config.example.json."))
     else:
         print(c_warn("[!] config.example.json is missing; nothing to copy. "
-                      "Create config.json yourself -- see README.md for the schema."))
+                      f"Create {config_path} yourself -- see README.md for the schema."))
 
     def _save_vt_key(key: str) -> None:
         try:
             current = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
         except json.JSONDecodeError as exc:
-            raise LabError(f"config.json is not valid JSON, can't add the VT key: {exc}") from exc
+            raise LabError(f"{config_path} is not valid JSON, can't add the VT key: {exc}") from exc
+        if not isinstance(current, dict):
+            raise LabError(f"{config_path} does not contain a JSON object, can't add the VT key")
         current["vt_api_key"] = key
+        config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-        print(c_ok("[ok] Saved VirusTotal API key to config.json (never logged or printed again)."))
+        print(c_ok(f"[ok] Saved VirusTotal API key to {config_path} (never logged or printed again)."))
 
     if vt_key:
         _save_vt_key(vt_key)
@@ -1733,7 +2780,7 @@ def cmd_setup(vt_key: str | None, skip_prompt: bool) -> int:
     print("  2. Point config.json's base_vm/base_snapshot at it (or add it under base_images --")
     print("     see `lab.py base-images`).")
     print("  3. Run `lab.py doctor` to confirm VirtualBox and your base VM are detected.")
-    print("  4. Run `lab.py menu` for a guided, categorized walkthrough of every command.")
+    print("  4. Run `lab.py menu` for a guided, categorized walkthrough of the commands.")
     print()
     print("See docs/QUICKSTART.md for the condensed version of this, and README.md for everything else.")
     return 0
@@ -1744,7 +2791,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         epilog=(
             "First time here? Run `lab.py setup` once, then `lab.py menu` for an "
-            "interactive, categorized walkthrough of every command, or `lab.py status` "
+            "interactive, categorized walkthrough of the commands (check/run first), or `lab.py status` "
             "for a one-screen view of what's configured right now. Commands group "
             "roughly as: VM lifecycle (create/start/stop/snapshot/restore/destroy/gc/panic), "
             "network & capture (network-profiles/capture-start/capture-stop/harden/vrde/memdump/inetsim/benchmark), "
@@ -1756,8 +2803,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--config", type=Path, default=ROOT / "config.json")
-    parser.add_argument("--dry-run", action="store_true", help="print hypervisor commands without executing")
+    # default=None (not the default path) so main() can tell an explicitly
+    # named --config -- which must exist -- from the built-in default,
+    # which may silently fall back to built-in defaults.
+    parser.add_argument("--config", type=Path, default=None,
+                        help="path to config.json (default: config.json next to lab.py; "
+                             "an explicitly named file must exist)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print what would happen without mutating anything: "
+                             "no files written, nothing submitted, no VM changed")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors in status/menu output")
     parser.add_argument("--version", action="version", version=f"WickedVmSandbox {__version__}")
     # The same three global flags are also accepted after the subcommand
@@ -1818,7 +2872,7 @@ def build_parser() -> argparse.ArgumentParser:
     harden_cmd = sub.add_parser("harden", parents=[common], help="spoof common VirtualBox fingerprints on a stopped VM")
     harden_cmd.add_argument("name")
     harden_cmd.add_argument("--mac", default=None, help="explicit MAC to set; random non-VirtualBox MAC if omitted")
-    harden_cmd.add_argument("--paravirt", choices=["minimal", "none"], default="minimal",
+    harden_cmd.add_argument("--paravirt", choices=["minimal", "none"], default="none",
                              help="'none' additionally hides the CPUID hypervisor-present bit "
                                   "(confirmed VirtualBox-developer fix for the most-checked VM "
                                   "detection); costs a paravirt timesync optimization")
@@ -1860,13 +2914,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="time snapshot/restore/start/stop/report against an existing VM (P6 performance gate)",
     )
     bench_cmd.add_argument("name")
+    bench_cmd.add_argument("--yes", action="store_true",
+                            help="benchmark even if the VM is not powered off "
+                                 "(benchmarking restores a snapshot and power-cycles "
+                                 "the VM, destroying its live session)")
     bench_cmd.add_argument("--json", action="store_true", help="print the full JSON result, not just a summary")
 
     gc_cmd = sub.add_parser(
         "gc", parents=[common],
         help="list (and optionally destroy) lab VMs older than the retention window",
     )
-    gc_cmd.add_argument("--days", type=int, default=None, help="override config.json's stale_vm_days")
+    gc_cmd.add_argument("--days", type=int, default=None,
+                         help="override config.json's stale_vm_days (must be >= 0)")
     gc_cmd.add_argument("--yes", action="store_true", help="actually destroy stale VMs instead of just listing them")
 
     watch_cmd = sub.add_parser(
@@ -1909,14 +2968,14 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="copy instead of move -- leave the original file where it was")
     quarantine_cmd.add_argument("--note", default="")
 
-    stage = sub.add_parser("stage-iso", parents=[common], help="copy a file into staging/ and mark it read-only")
+    stage = sub.add_parser("stage-iso", parents=[common], help="build a read-only ISO9660/Joliet image of a file in staging/ for attaching to a VM")
     stage.add_argument("source", type=Path)
     stage.add_argument("--name")
     stage.add_argument("--staging-dir", type=Path, default=ROOT / "staging")
 
     transfer_in = sub.add_parser(
         "transfer-in", parents=[common],
-        help="consent-gated host-to-VM file transfer: stage read-only, attach, notify -- one-way, always")
+        help="consent-gated host-to-VM file transfer: build a read-only ISO, attach it, notify -- one-way, always")
     transfer_in.add_argument("source", type=Path)
     transfer_in.add_argument("vm_name")
     transfer_in.add_argument("--name", help="rename the file as it lands in the VM's optical drive")
@@ -1982,8 +3041,65 @@ def build_parser() -> argparse.ArgumentParser:
                              help="also scan the file locally with clamscan if installed "
                                   "(free, offline; `apt install clamav` / `brew install clamav`)")
 
+    def _add_scanner_flags(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--no-clamav", action="store_true",
+                            help="skip the local ClamAV scan (on by default if clamscan is installed)")
+        parser.add_argument("--no-vt-lookup", action="store_true",
+                            help="skip the VirusTotal hash lookup (on by default when vt_api_key is configured; sends only the SHA-256)")
+        parser.add_argument("--mb-lookup", action="store_true",
+                            help="also check the SHA-256 against abuse.ch MalwareBazaar (hash only, never the file)")
+        parser.add_argument("--yara-rules", type=Path, default=None,
+                            help="directory of YARA rules for static triage")
+
+    check_cmd = sub.add_parser(
+        "check", parents=[common],
+        help="malicious-findings verdict report for a file (triage + scanners, no VM, never executes it)")
+    check_cmd.add_argument("file_path", type=Path)
+    check_cmd.add_argument("--out", type=Path, default=None,
+                           help="report bundle directory (default: reports/check-<hash>-<timestamp>/)")
+    _add_scanner_flags(check_cmd)
+
+    pcap_cmd = sub.add_parser(
+        "pcap-summary", parents=[common],
+        help="summarize a packet capture: flows, DNS, HTTP, TLS SNI, IOCs (no Wireshark needed)")
+    pcap_cmd.add_argument("pcap_path", type=Path)
+    pcap_cmd.add_argument("--json", action="store_true", help="print the full summary as JSON")
+
+    run_cmd = sub.add_parser(
+        "run", parents=[common],
+        help="test a file in a clean VM end to end: check, clone, harden, ISO in, "
+             "capture while you test it in the guest, verdict report bundle")
+    run_cmd.add_argument("file_path", type=Path)
+    run_cmd.add_argument("--name", default=None,
+                         help="VM name (default: <vm_prefix>run-<timestamp>)")
+    run_cmd.add_argument("--os", default=None,
+                         help="named base image from config.json's base_images (e.g. win11)")
+    run_cmd.add_argument("--network", default=None,
+                         choices=sorted(set(network_profiles.PROFILES)
+                                        | set(network_profiles.LEGACY_ALIASES)),
+                         help="network profile for the test VM (default: config default_network)")
+    run_cmd.add_argument("--i-understand-the-risk", action="store_true",
+                         help="required for network profiles that require active capture")
+    run_cmd.add_argument("--timeout", type=int, default=300,
+                         help="seconds to let the VM run while you test (default 300; "
+                              "Enter finishes early; 0 = wait for Enter only)")
+    run_cmd.add_argument("--headless", action="store_true",
+                         help="start the VM without a GUI window (default: GUI, so you can use the guest)")
+    run_cmd.add_argument("--no-capture", action="store_true",
+                         help="skip packet capture (no network findings in the report)")
+    run_cmd.add_argument("--no-harden", action="store_true",
+                         help="skip VM fingerprint hardening")
+    run_cmd.add_argument("--keep-vm", action="store_true",
+                         help="stop and keep the VM as-is afterwards (default: restore clean snapshot if present)")
+    run_cmd.add_argument("--destroy", action="store_true",
+                         help="destroy the VM afterwards instead of keeping it")
+    run_cmd.add_argument("--out", type=Path, default=None,
+                         help="evidence bundle directory (default: reports/run-<timestamp>-<hash>/)")
+    _add_scanner_flags(run_cmd)
+
     audit_cmd = sub.add_parser("audit", parents=[common], help="show recent audit-log entries")
-    audit_cmd.add_argument("--limit", type=int, default=20)
+    audit_cmd.add_argument("--limit", type=int, default=20,
+                            help="number of recent entries to show (must be >= 1)")
 
     setup_cmd = sub.add_parser(
         "setup", parents=[common], help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
@@ -2024,43 +3140,82 @@ def main(argv: list[str] | None = None) -> int:
                 f"{args.snapshot_pos!r} and --snapshot {args.snapshot!r}")
         args.snapshot = args.snapshot or args.snapshot_pos or "clean"
     _Ansi.configure(getattr(args, "no_color", False))
+    # An explicitly named --config must exist (setup excepted: creating it
+    # is setup's job); only the built-in default may silently fall back.
+    explicit_config = getattr(args, "config", None) is not None
+    config_path = args.config if explicit_config else ROOT / "config.json"
     try:
-        config = LabConfig.load(args.config)
+        if args.command == "setup":
+            return cmd_setup(args.vt_key, args.yes,
+                             config_path=config_path, dry_run=args.dry_run)
+        if args.command == "menu":
+            # The menu dispatches through main() per choice, so config is
+            # loaded (and validated) by each dispatched command; loading
+            # it here would also block menu -> setup from creating a
+            # not-yet-existing explicit config.
+            return cmd_menu(dry_run=args.dry_run,
+                            config_path=args.config if explicit_config else None)
+        config = LabConfig.load(config_path, explicit=explicit_config)
         if args.command == "quarantine":
-            return cmd_quarantine(args.file_path, args.keep, args.note)
+            return cmd_quarantine(args.file_path, args.keep, args.note,
+                                  dry_run=args.dry_run)
         if args.command == "hash":
-            return cmd_hash(config, args.file_path, args.note)
+            return cmd_hash(config, args.file_path, args.note, dry_run=args.dry_run)
         if args.command == "stage-iso":
-            return cmd_stage_iso(args.staging_dir, args.source, args.name)
+            return cmd_stage_iso(args.staging_dir, args.source, args.name,
+                                 dry_run=args.dry_run)
         if args.command == "transfer-in":
             vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
             lab = Lab(config, vbox)
             return cmd_transfer_in(lab, config, args.source, args.vm_name, args.staging_dir,
-                                    args.name, args.yes, args.notify)
+                                    args.name, args.yes, args.notify,
+                                    dry_run=args.dry_run)
         if args.command == "canary":
-            return cmd_canary(config)
+            return cmd_canary(config, dry_run=args.dry_run)
         if args.command == "evidence-status":
             return cmd_evidence_status(config)
         if args.command == "verify-isolation":
             return cmd_verify_isolation(Lab(config, VBox("VBoxManage", dry_run=True)))
         if args.command == "cape-submit":
-            return cmd_cape_submit(config, args.file_path, args.note, args)
+            return cmd_cape_submit(config, args.file_path, args.note, args,
+                                   dry_run=args.dry_run)
         if args.command == "cape-status":
-            return cmd_cape_status(config, args.task_id)
+            return cmd_cape_status(config, args.task_id, dry_run=args.dry_run)
         if args.command == "cape-report":
-            return cmd_cape_report(config, args.task_id)
+            return cmd_cape_report(config, args.task_id, dry_run=args.dry_run)
         if args.command == "cape-submit-url":
-            return cmd_cape_submit_url(config, args.url, args.note, args)
+            return cmd_cape_submit_url(config, args.url, args.note, args,
+                                       dry_run=args.dry_run)
         if args.command == "cape-list":
             return cmd_cape_list()
         if args.command == "cape-summary":
-            return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs, args.notify)
+            return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs,
+                                    args.notify, dry_run=args.dry_run)
+        if args.command == "check":
+            return cmd_check(config, args.file_path, args.out,
+                             use_clamav=not args.no_clamav,
+                             use_vt=not args.no_vt_lookup,
+                             use_mb=args.mb_lookup,
+                             yara_rules=args.yara_rules,
+                             dry_run=args.dry_run)
+        if args.command == "pcap-summary":
+            return cmd_pcap_summary(args.pcap_path, args.json,
+                                    dry_run=args.dry_run)
+        if args.command == "run":
+            if args.keep_vm and args.destroy:
+                parser.error("run got both --keep-vm and --destroy; pick one")
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
+            return cmd_run(Lab(config, vbox), config, args)
         if args.command == "triage":
             return cmd_triage(config, args.file_path, args.yara_rules,
-                               args.vt_lookup, args.mb_lookup, args.clamav)
-        if args.command == "setup":
-            return cmd_setup(args.vt_key, args.yes)
+                               args.vt_lookup, args.mb_lookup, args.clamav,
+                               dry_run=args.dry_run)
         if args.command == "mcp-server":
+            if args.dry_run:
+                print("DRY RUN: would start the MCP stdio server"
+                      + (" with action tools exposed" if args.allow_actions else "")
+                      + "; nothing was started.")
+                return 0
             import mcp_server  # local import: avoids a lab.py <-> mcp_server.py import cycle
             return mcp_server.run_server(config, args.allow_actions)
         if args.command == "network-profiles":
@@ -2079,38 +3234,47 @@ def main(argv: list[str] | None = None) -> int:
             lab.inetsim_control(args.action, args.host, args.user, args.key, args.dry_run)
             return 0
         if args.command == "audit":
-            for entry in audit_log().tail(args.limit):
+            for entry in _audit_tail(args.limit):
                 print(json.dumps(entry))
             return 0
         if args.command == "status":
             return cmd_status(config)
-        if args.command == "menu":
-            return cmd_menu()
         if args.command == "dashboard":
-            return cmd_dashboard(config, args.out, args.open)
-        if args.command == "gc" and not args.yes:
-            # Listing never touches VirtualBox -- it only reads runs/*.json
-            # manifests -- so don't force a VBoxManage install just to see
-            # what's stale. Only --yes (which destroys) needs the real thing.
+            return cmd_dashboard(config, args.out, args.open, dry_run=args.dry_run)
+        if args.command == "gc" and (args.dry_run or not args.yes):
+            # Listing (and any dry-run) never touches VirtualBox -- it only
+            # reads runs/*.json manifests -- so don't force a VBoxManage
+            # install just to see what's stale. Only a real --yes (which
+            # destroys) needs the real thing.
             lab = Lab(config, VBox("VBoxManage", dry_run=True))
-            stale = lab.stale_vms(args.days)
-            threshold = args.days if args.days is not None else config.stale_vm_days
-            if not stale:
-                print(f"No lab VMs older than {threshold} days.")
-                return 0
-            print(f"{len(stale)} lab VM(s) older than {threshold} days:")
-            for entry in stale:
-                print(f"  {entry['name']}\t{entry['age_days']}d old\tcreated {entry['created_utc']}")
-            print("Re-run with --yes to destroy these. Nothing was changed.")
+            return cmd_gc(lab, config, args.days, args.yes, dry_run=args.dry_run)
+        if args.command == "panic" and args.dry_run:
+            # Honest dry-run: enumerating VMs would mean really calling
+            # VBoxManage, so we cannot claim there is nothing to stop.
+            print("DRY RUN: would force-poweroff every running/paused/stuck "
+                  f"lab VM (prefix {config.vm_prefix!r}); cannot enumerate "
+                  "VMs in dry-run, so which VMs would be stopped is unknown. "
+                  "Nothing was stopped.")
+            return 0
+        if args.command == "benchmark" and args.dry_run:
+            require_safe_name(args.name, config.vm_prefix)
+            print(f"DRY RUN: would benchmark {args.name} (take a uniquely-named "
+                  "temp snapshot, restore it, start, power off, report, delete "
+                  "the temp snapshot, and write a benchmark result under "
+                  f"{ROOT / 'runs'}); nothing was run or written.")
             return 0
         vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
         if args.command == "doctor":
             return doctor(config, vbox)
         lab = Lab(config, vbox)
         if args.command == "list":
-            for name in lab.vm_names():
-                if name.startswith(config.vm_prefix):
-                    print(name)
+            if args.dry_run:
+                print("DRY RUN: would list lab VMs via VBoxManage; cannot "
+                      "enumerate VMs in dry-run. Nothing was changed.")
+            else:
+                for name in lab.vm_names():
+                    if name.startswith(config.vm_prefix):
+                        print(name)
         elif args.command == "create":
             lab.create(args)
         elif args.command == "start":
@@ -2153,11 +3317,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(c_dim(f"  {entry['name']}: already {entry['state']}"))
                 else:
                     print(c_dim(f"  {entry['name']}: {entry['action']} ({entry.get('detail', '')})"))
-            failed = [r for r in results if r["action"] == "FAILED"]
-            if failed:
+            # Skipped (state unreadable) counts as failure too: panic did
+            # not establish that everything is stopped.
+            if any(r["action"] in {"FAILED", "skipped"} for r in results):
                 return 2
         elif args.command == "benchmark":
-            result = lab.benchmark(args.name)
+            result = lab.benchmark(args.name, yes=args.yes)
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
@@ -2180,24 +3345,13 @@ def main(argv: list[str] | None = None) -> int:
             if result["budget_failures"]:
                 return 2
         elif args.command == "gc":
-            # Reached only with --yes (the list-only path above returns
+            # Reached only with a real --yes (listing/dry-run return above
             # before VBoxManage is resolved).
-            stale = lab.stale_vms(args.days)
-            threshold = args.days if args.days is not None else config.stale_vm_days
-            if not stale:
-                print(f"No lab VMs older than {threshold} days.")
-                return 0
-            print(f"Destroying {len(stale)} lab VM(s) older than {threshold} days:")
-            for entry in stale:
-                try:
-                    lab.destroy(entry["name"], confirmed=True)
-                except LabError as exc:
-                    print(f"  skipped {entry['name']}: {exc}", file=sys.stderr)
+            return cmd_gc(lab, config, args.days, yes=True)
         return 0
     except (LabError, json.JSONDecodeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

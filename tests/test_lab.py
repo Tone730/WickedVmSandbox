@@ -322,7 +322,7 @@ class CmdWatchTests(unittest.TestCase):
         lab = Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
         buf = io.StringIO()
         with redirect_stdout(buf):
-            result = lab_module.cmd_watch(lab, "SL-demo", interval=0, auto_panic=False, max_checks=2)
+            result = lab_module.cmd_watch(lab, "SL-demo", interval=0.01, auto_panic=False, max_checks=2)
         self.assertEqual(result, 0)
         self.assertEqual(buf.getvalue().count("state=running"), 2)
 
@@ -339,7 +339,7 @@ class CmdWatchTests(unittest.TestCase):
         lab = Lab(LabConfig(), FakeVBox("VBoxManage", dry_run=False))
         buf = io.StringIO()
         with redirect_stdout(buf):
-            lab_module.cmd_watch(lab, "SL-demo", interval=0, auto_panic=True, max_checks=1)
+            lab_module.cmd_watch(lab, "SL-demo", interval=0.01, auto_panic=True, max_checks=1)
         self.assertIn("auto-panic powered it off", buf.getvalue())
 
 
@@ -391,14 +391,15 @@ class CmdTransferInTests(unittest.TestCase):
             result, out = self._run(tmp, yes=True)
             self.assertEqual(result, 0)
             self.assertIn("Transferred", out)
-            self.assertTrue((Path(tmp) / "staging" / "payload.bin").exists())
+            # transfer-in now builds a real ISO; sample lives inside it
+            self.assertTrue((Path(tmp) / "staging" / "payload.iso").exists())
 
     def test_declining_the_prompt_cancels_and_stages_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, out = self._run(tmp, monkeypatch_input="n")
             self.assertEqual(result, 1)
             self.assertIn("cancelled", out)
-            self.assertFalse((Path(tmp) / "staging" / "payload.bin").exists())
+            self.assertFalse((Path(tmp) / "staging" / "payload.iso").exists())
 
     def test_confirmation_shows_hash_size_and_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
