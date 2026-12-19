@@ -1,4 +1,5 @@
-# Sandbox Lab
+# WickedVmSandbox
+
 
 A small, dependency-free controller for disposable VirtualBox VMs, plus a research-backed path to a dedicated CAPEv2 + KVM malware-analysis host.
 

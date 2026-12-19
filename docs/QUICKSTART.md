@@ -60,10 +60,10 @@ An interactive, categorized walkthrough of every command -- the fastest way
 to find what you need without memorizing flags. Or jump straight to:
 
 ```sh
-python3 lab.py create test1          # clone a disposable VM
-python3 lab.py start test1 --gui     # boot it with a window
+python3 lab.py create test1          # clone a disposable VM (named SL-test1)
+python3 lab.py start SL-test1 --gui  # boot it with a window
 python3 lab.py triage somefile.exe   # static triage before you even touch the VM
-python3 lab.py transfer-in somefile.exe test1   # consent-gated host -> VM copy
+python3 lab.py transfer-in somefile.exe SL-test1   # consent-gated host -> VM copy
 python3 lab.py dashboard --open      # open the browser dashboard
 python3 lab.py panic                 # kill switch: stop every lab VM, now
 ```
