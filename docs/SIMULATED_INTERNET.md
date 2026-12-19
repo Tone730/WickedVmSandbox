@@ -70,7 +70,7 @@ of your choice — the internal network itself has no route to the host),
 then:
 
 ```bash
-sudo ./setup-inetsim.sh 10.60.0.2
+sudo bash ./setup-inetsim.sh 10.60.0.2
 ```
 
 This installs INetSim, writes an `/etc/inetsim/inetsim.conf` that binds
