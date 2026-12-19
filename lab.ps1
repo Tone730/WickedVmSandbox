@@ -63,12 +63,12 @@ function Invoke-Lab {
 }
 
 switch ($Command) {
-    "doctor"          { Invoke-Lab @("doctor") }
-    "list"            { Invoke-Lab @("list") }
-    "canary"          { Invoke-Lab @("canary") }
-    "evidence-status" { Invoke-Lab @("evidence-status") }
+    "doctor"          { Invoke-Lab (@("doctor") + $Rest) }
+    "list"            { Invoke-Lab (@("list") + $Rest) }
+    "canary"          { Invoke-Lab (@("canary") + $Rest) }
+    "evidence-status" { Invoke-Lab (@("evidence-status") + $Rest) }
     "create"          { Invoke-Lab (@("create") + $Rest) }
-    "base-images"     { Invoke-Lab @("base-images") }
+    "base-images"     { Invoke-Lab (@("base-images") + $Rest) }
     "start"           { Invoke-Lab (@("start") + $Rest) }
     "stop"            { Invoke-Lab (@("stop") + $Rest) }
     "snapshot"        { Invoke-Lab (@("snapshot") + $Rest) }
@@ -84,10 +84,10 @@ switch ($Command) {
     "cape-submit-url" { Invoke-Lab (@("cape-submit-url") + $Rest) }
     "cape-status"     { Invoke-Lab (@("cape-status") + $Rest) }
     "cape-report"     { Invoke-Lab (@("cape-report") + $Rest) }
-    "cape-list"       { Invoke-Lab @("cape-list") }
+    "cape-list"       { Invoke-Lab (@("cape-list") + $Rest) }
     "cape-summary"    { Invoke-Lab (@("cape-summary") + $Rest) }
     "triage"          { Invoke-Lab (@("triage") + $Rest) }
-    "network-profiles" { Invoke-Lab @("network-profiles") }
+    "network-profiles" { Invoke-Lab (@("network-profiles") + $Rest) }
     "capture-start"   { Invoke-Lab (@("capture-start") + $Rest) }
     "capture-stop"    { Invoke-Lab (@("capture-stop") + $Rest) }
     "harden"          { Invoke-Lab (@("harden") + $Rest) }
@@ -96,14 +96,14 @@ switch ($Command) {
     "inetsim"         { Invoke-Lab (@("inetsim") + $Rest) }
     "benchmark"       { Invoke-Lab (@("benchmark") + $Rest) }
     "gc"              { Invoke-Lab (@("gc") + $Rest) }
-    "panic"           { Invoke-Lab @("panic") }
+    "panic"           { Invoke-Lab (@("panic") + $Rest) }
     "watch"           { Invoke-Lab (@("watch") + $Rest) }
-    "verify-isolation" { Invoke-Lab @("verify-isolation") }
+    "verify-isolation" { Invoke-Lab (@("verify-isolation") + $Rest) }
     "setup"           { Invoke-Lab (@("setup") + $Rest) }
     "mcp-server"      { Invoke-Lab (@("mcp-server") + $Rest) }
-    "status"          { Invoke-Lab @("status") }
+    "status"          { Invoke-Lab (@("status") + $Rest) }
     "dashboard"       { Invoke-Lab (@("dashboard") + $Rest) }
-    "menu"            { Invoke-Lab @("menu") }
+    "menu"            { Invoke-Lab (@("menu") + $Rest) }
     "audit"           { Invoke-Lab (@("audit") + $Rest) }
     "raw"             { Invoke-Lab $Rest }
     default {

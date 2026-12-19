@@ -36,6 +36,7 @@ import triage
 import vt_lookup
 
 ROOT = Path(__file__).resolve().parent
+__version__ = "1.0.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
@@ -417,7 +418,8 @@ class Lab:
         return image.get("base_vm"), image.get("base_snapshot")
 
     def create(self, args: argparse.Namespace) -> None:
-        name = args.name or f"{self.config.vm_prefix}{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        name = (getattr(args, "name", None) or getattr(args, "name_pos", None)
+                or f"{self.config.vm_prefix}{datetime.now().strftime('%Y%m%d-%H%M%S')}")
         if not name.startswith(self.config.vm_prefix):
             name = self.config.vm_prefix + name
         os_base_vm, os_snapshot = self.resolve_base_image(getattr(args, "os", None))
@@ -1757,12 +1759,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--dry-run", action="store_true", help="print hypervisor commands without executing")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors in status/menu output")
+    parser.add_argument("--version", action="version", version=f"WickedVmSandbox {__version__}")
+    # The same three global flags are also accepted after the subcommand
+    # (`lab.py status --no-color`, `lab.py create demo --dry-run`) -- the
+    # order people naturally type, and the order the docs/menu produce.
+    # SUPPRESS defaults mean an absent flag here never clobbers a value
+    # given before the subcommand.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, default=argparse.SUPPRESS,
+                        help="path to config.json (default: next to lab.py)")
+    common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS,
+                        help="print hypervisor commands without executing")
+    common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS,
+                        help="disable ANSI colors in status/menu output")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor")
-    sub.add_parser("list")
+    sub.add_parser("doctor", parents=[common])
+    sub.add_parser("list", parents=[common])
 
-    create = sub.add_parser("create", help="linked-clone a clean base snapshot")
-    create.add_argument("--name")
+    create = sub.add_parser("create", parents=[common], help="linked-clone a clean base snapshot")
+    create.add_argument("name_pos", nargs="?", metavar="name",
+                        help="VM name (the vm_prefix from config.json is added if missing); "
+                             "same as --name")
+    create.add_argument("--name", help="VM name; alternative to the positional name")
     create.add_argument("--os", default=None,
                          help="named base image from config.json's base_images (e.g. win11, win10, ubuntu); "
                               "--base-vm/--snapshot override it if also given")
@@ -1784,20 +1802,20 @@ def build_parser() -> argparse.ArgumentParser:
                               "testing: bidirectional clipboard + drag-and-drop for sitting down and using "
                               "an ordinary app -- opt in deliberately, this is a convenience trade-off")
 
-    sub.add_parser("base-images", help="list named base images configured in config.json's base_images")
+    sub.add_parser("base-images", parents=[common], help="list named base images configured in config.json's base_images")
 
-    sub.add_parser("network-profiles", help="list available network egress profiles and their risk")
+    sub.add_parser("network-profiles", parents=[common], help="list available network egress profiles and their risk")
 
-    capture_start = sub.add_parser("capture-start", help="start a VBoxManage NIC trace (pcap) on a VM")
+    capture_start = sub.add_parser("capture-start", parents=[common], help="start a VBoxManage NIC trace (pcap) on a VM")
     capture_start.add_argument("name")
     capture_start.add_argument("--iface", type=int, default=1)
     capture_start.add_argument("--dest", type=Path, default=None)
 
-    capture_stop = sub.add_parser("capture-stop", help="stop an active NIC trace on a VM")
+    capture_stop = sub.add_parser("capture-stop", parents=[common], help="stop an active NIC trace on a VM")
     capture_stop.add_argument("name")
     capture_stop.add_argument("--iface", type=int, default=1)
 
-    harden_cmd = sub.add_parser("harden", help="spoof common VirtualBox fingerprints on a stopped VM")
+    harden_cmd = sub.add_parser("harden", parents=[common], help="spoof common VirtualBox fingerprints on a stopped VM")
     harden_cmd.add_argument("name")
     harden_cmd.add_argument("--mac", default=None, help="explicit MAC to set; random non-VirtualBox MAC if omitted")
     harden_cmd.add_argument("--paravirt", choices=["minimal", "none"], default="minimal",
@@ -1806,7 +1824,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   "detection); costs a paravirt timesync optimization")
 
     vrde_cmd = sub.add_parser(
-        "vrde",
+        "vrde", parents=[common],
         help="toggle built-in remote desktop (RDP) on a stopped VM, for using its real desktop remotely",
     )
     vrde_cmd.add_argument("name")
@@ -1816,7 +1834,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="bind address; 127.0.0.1 (default) keeps it local-only")
 
     memdump_cmd = sub.add_parser(
-        "memdump",
+        "memdump", parents=[common],
         help="dump a running VM's RAM (VBoxManage debugvm dumpvmcore) for Volatility analysis",
     )
     memdump_cmd.add_argument("name")
@@ -1824,12 +1842,12 @@ def build_parser() -> argparse.ArgumentParser:
                               help="output path; defaults to runs/memdumps/<name>-<timestamp>.elf")
 
     sub.add_parser(
-        "panic",
+        "panic", parents=[common],
         help="break-glass kill switch: force-poweroff every lab VM that's running/paused/stuck, no confirmation",
     )
 
     inetsim_cmd = sub.add_parser(
-        "inetsim",
+        "inetsim", parents=[common],
         help="start/stop/check the INetSim fake-internet VM over SSH (see docs/SIMULATED_INTERNET.md)",
     )
     inetsim_cmd.add_argument("action", choices=["start", "stop", "status"])
@@ -1838,21 +1856,21 @@ def build_parser() -> argparse.ArgumentParser:
     inetsim_cmd.add_argument("--key", default=None, help="SSH private key path; overrides config.json's inetsim_ssh_key")
 
     bench_cmd = sub.add_parser(
-        "benchmark",
+        "benchmark", parents=[common],
         help="time snapshot/restore/start/stop/report against an existing VM (P6 performance gate)",
     )
     bench_cmd.add_argument("name")
     bench_cmd.add_argument("--json", action="store_true", help="print the full JSON result, not just a summary")
 
     gc_cmd = sub.add_parser(
-        "gc",
+        "gc", parents=[common],
         help="list (and optionally destroy) lab VMs older than the retention window",
     )
     gc_cmd.add_argument("--days", type=int, default=None, help="override config.json's stale_vm_days")
     gc_cmd.add_argument("--yes", action="store_true", help="actually destroy stale VMs instead of just listing them")
 
     watch_cmd = sub.add_parser(
-        "watch", help="poll a VM's state; with --auto-panic, power it off if it becomes 'stuck'")
+        "watch", parents=[common], help="poll a VM's state; with --auto-panic, power it off if it becomes 'stuck'")
     watch_cmd.add_argument("name")
     watch_cmd.add_argument("--interval", type=float, default=5.0, help="seconds between polls")
     watch_cmd.add_argument("--auto-panic", action="store_true",
@@ -1862,39 +1880,42 @@ def build_parser() -> argparse.ArgumentParser:
                             help="stop after this many polls instead of running until Ctrl+C")
 
     for name in ("start", "stop", "restore", "snapshot", "destroy", "report"):
-        command = sub.add_parser(name)
+        command = sub.add_parser(name, parents=[common])
         command.add_argument("name")
         if name == "start":
             command.add_argument("--gui", action="store_true")
         elif name == "stop":
             command.add_argument("--hard", action="store_true")
         elif name in {"restore", "snapshot"}:
-            command.add_argument("--snapshot", default="clean")
+            command.add_argument("snapshot_pos", nargs="?", metavar="snapshot",
+                                 help="snapshot name (default: clean); same as --snapshot")
+            command.add_argument("--snapshot", default=None,
+                                 help="snapshot name; alternative to the positional snapshot")
         elif name == "destroy":
             command.add_argument("--yes", action="store_true")
 
-    attach = sub.add_parser("attach-iso", help="attach a staged read-only ISO to a VM's optical drive")
+    attach = sub.add_parser("attach-iso", parents=[common], help="attach a staged read-only ISO to a VM's optical drive")
     attach.add_argument("name")
     attach.add_argument("iso_path", type=Path)
 
-    hash_cmd = sub.add_parser("hash", help="SHA-256 a submitted file without executing or copying it")
+    hash_cmd = sub.add_parser("hash", parents=[common], help="SHA-256 a submitted file without executing or copying it")
     hash_cmd.add_argument("file_path", type=Path)
     hash_cmd.add_argument("--note", default="")
 
     quarantine_cmd = sub.add_parser(
-        "quarantine", help="pull a suspicious file out of circulation (.vir rename + read-only + optional encrypted zip)")
+        "quarantine", parents=[common], help="pull a suspicious file out of circulation (.vir rename + read-only + optional encrypted zip)")
     quarantine_cmd.add_argument("file_path", type=Path)
     quarantine_cmd.add_argument("--keep", action="store_true",
                                  help="copy instead of move -- leave the original file where it was")
     quarantine_cmd.add_argument("--note", default="")
 
-    stage = sub.add_parser("stage-iso", help="copy a file into staging/ and mark it read-only")
+    stage = sub.add_parser("stage-iso", parents=[common], help="copy a file into staging/ and mark it read-only")
     stage.add_argument("source", type=Path)
     stage.add_argument("--name")
     stage.add_argument("--staging-dir", type=Path, default=ROOT / "staging")
 
     transfer_in = sub.add_parser(
-        "transfer-in",
+        "transfer-in", parents=[common],
         help="consent-gated host-to-VM file transfer: stage read-only, attach, notify -- one-way, always")
     transfer_in.add_argument("source", type=Path)
     transfer_in.add_argument("vm_name")
@@ -1906,9 +1927,9 @@ def build_parser() -> argparse.ArgumentParser:
                               help="send a best-effort webhook notification of what was transferred "
                                    "(requires notify_webhook_url in config.json)")
 
-    sub.add_parser("canary", help="harmless end-to-end smoke test of the evidence pipeline")
-    sub.add_parser("evidence-status", help="show evidence run count, total size, and quota")
-    sub.add_parser("verify-isolation",
+    sub.add_parser("canary", parents=[common], help="harmless end-to-end smoke test of the evidence pipeline")
+    sub.add_parser("evidence-status", parents=[common], help="show evidence run count, total size, and quota")
+    sub.add_parser("verify-isolation", parents=[common],
                     help="report each lab VM's recorded data channels and network risk from its manifest")
 
     def _add_cape_submission_flags(parser: argparse.ArgumentParser) -> None:
@@ -1920,25 +1941,25 @@ def build_parser() -> argparse.ArgumentParser:
                              help='CAPE package options string, e.g. "route=internet,human=1"')
         parser.add_argument("--machine", default=None, help="specific CAPE analysis machine label/id to use")
 
-    cape_submit = sub.add_parser("cape-submit", help="submit a file to a dedicated CAPEv2 host for detonation")
+    cape_submit = sub.add_parser("cape-submit", parents=[common], help="submit a file to a dedicated CAPEv2 host for detonation")
     cape_submit.add_argument("file_path", type=Path)
     cape_submit.add_argument("--note", default="")
     _add_cape_submission_flags(cape_submit)
 
-    cape_submit_url = sub.add_parser("cape-submit-url", help="submit a URL to a dedicated CAPEv2 host for detonation")
+    cape_submit_url = sub.add_parser("cape-submit-url", parents=[common], help="submit a URL to a dedicated CAPEv2 host for detonation")
     cape_submit_url.add_argument("url")
     cape_submit_url.add_argument("--note", default="")
     _add_cape_submission_flags(cape_submit_url)
 
-    cape_status = sub.add_parser("cape-status", help="poll task status on the CAPEv2 host")
+    cape_status = sub.add_parser("cape-status", parents=[common], help="poll task status on the CAPEv2 host")
     cape_status.add_argument("task_id", type=int)
 
-    cape_report = sub.add_parser("cape-report", help="pull back only the JSON report for a task")
+    cape_report = sub.add_parser("cape-report", parents=[common], help="pull back only the JSON report for a task")
     cape_report.add_argument("task_id", type=int)
 
-    sub.add_parser("cape-list", help="list locally recorded CAPE tasks")
+    sub.add_parser("cape-list", parents=[common], help="list locally recorded CAPE tasks")
 
-    cape_summary = sub.add_parser("cape-summary", help="condense an already-fetched CAPE report into a short summary")
+    cape_summary = sub.add_parser("cape-summary", parents=[common], help="condense an already-fetched CAPE report into a short summary")
     cape_summary.add_argument("task_id", type=int)
     cape_summary.add_argument("--html", action="store_true", help="also write a static HTML summary page")
     cape_summary.add_argument("--export-iocs", action="store_true",
@@ -1946,7 +1967,7 @@ def build_parser() -> argparse.ArgumentParser:
     cape_summary.add_argument("--notify", action="store_true",
                                help="send a best-effort webhook notification (requires notify_webhook_url in config.json)")
 
-    triage_cmd = sub.add_parser("triage", help="read-only static triage of a submitted file (no execution)")
+    triage_cmd = sub.add_parser("triage", parents=[common], help="read-only static triage of a submitted file (no execution)")
     triage_cmd.add_argument("file_path", type=Path)
     triage_cmd.add_argument("--yara-rules", type=Path, default=None,
                              help="directory of YARA rules; scanned with the `yara` CLI if installed")
@@ -1961,18 +1982,18 @@ def build_parser() -> argparse.ArgumentParser:
                              help="also scan the file locally with clamscan if installed "
                                   "(free, offline; `apt install clamav` / `brew install clamav`)")
 
-    audit_cmd = sub.add_parser("audit", help="show recent audit-log entries")
+    audit_cmd = sub.add_parser("audit", parents=[common], help="show recent audit-log entries")
     audit_cmd.add_argument("--limit", type=int, default=20)
 
     setup_cmd = sub.add_parser(
-        "setup", help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
+        "setup", parents=[common], help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
     setup_cmd.add_argument("--vt-key", default=None,
                             help="VirusTotal API key to store non-interactively (skips the prompt)")
     setup_cmd.add_argument("--yes", action="store_true",
                             help="skip the interactive VT-key prompt (for non-interactive/CI use)")
 
     mcp_cmd = sub.add_parser(
-        "mcp-server",
+        "mcp-server", parents=[common],
         help="run this lab as an MCP (Model Context Protocol) stdio server, for Claude Desktop/Code "
              "or another MCP client -- see docs/MCP.md")
     mcp_cmd.add_argument(
@@ -1980,17 +2001,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="also expose lab_panic (stop everything) and lab_quarantine_file as tools; "
              "create/start/destroy/transfer-in/cape-submit are never exposed, with or without this flag")
 
-    sub.add_parser("status", help="one-screen dashboard of this lab's current state")
-    sub.add_parser("menu", help="interactive categorized menu -- browse commands instead of memorizing them")
+    sub.add_parser("status", parents=[common], help="one-screen dashboard of this lab's current state")
+    sub.add_parser("menu", parents=[common], help="interactive categorized menu -- browse commands instead of memorizing them")
 
-    dashboard_cmd = sub.add_parser("dashboard", help="render a browser-viewable HTML status dashboard")
+    dashboard_cmd = sub.add_parser("dashboard", parents=[common], help="render a browser-viewable HTML status dashboard")
     dashboard_cmd.add_argument("--out", type=Path, default=None, help="output path (default: ROOT/dashboard.html)")
     dashboard_cmd.add_argument("--open", action="store_true", help="open the dashboard in a browser after writing it")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "create":
+        if args.name and args.name_pos and args.name != args.name_pos:
+            parser.error(f"create got two different names: {args.name_pos!r} and --name {args.name!r}")
+        args.name = args.name or args.name_pos
+    if args.command in {"restore", "snapshot"}:
+        if args.snapshot and args.snapshot_pos and args.snapshot != args.snapshot_pos:
+            parser.error(
+                f"{args.command} got two different snapshots: "
+                f"{args.snapshot_pos!r} and --snapshot {args.snapshot!r}")
+        args.snapshot = args.snapshot or args.snapshot_pos or "clean"
     _Ansi.configure(getattr(args, "no_color", False))
     try:
         config = LabConfig.load(args.config)

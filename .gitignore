@@ -4,13 +4,24 @@ __pycache__/
 
 # Runtime state — not source. Each is created fresh by the tool itself.
 config.json
+config.json.bak
+.env
 runs/*.json
 runs/memdumps/
 logs/*.jsonl
+logs/*.jsonl.1
 evidence/*
 cape_tasks/*
 staging/*
 configs/*
+captures/*
+quarantine/*
+reports/*
+dashboard.html
+*.pcap
+*.pcapng
+*.vir
+*.iso
 
 # Keep the directories themselves and example files
 !runs/.gitkeep
@@ -19,4 +30,7 @@ configs/*
 !cape_tasks/.gitkeep
 !staging/.gitkeep
 !configs/.gitkeep
+!captures/.gitkeep
+!quarantine/.gitkeep
+!reports/.gitkeep
 !config.example.json
