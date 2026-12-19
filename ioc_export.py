@@ -20,6 +20,7 @@ import ipaddress
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -133,17 +134,80 @@ def to_flat_list(summary: dict[str, Any]) -> list[str]:
     return _validated_hosts(summary) + _validated_domains(summary)
 
 
+def to_suricata_rules(summary: dict[str, Any], sid_start: int = 1000001) -> str:
+    """Suricata alert rules for the indicators: DNS query + TLS SNI +
+    HTTP host matches for domains, destination-IP matches for hosts.
+    Alert-only (no drop) -- review before deploying anywhere."""
+    summary = _require_summary(summary)
+    if isinstance(sid_start, bool) or not isinstance(sid_start, int) or sid_start < 1:
+        raise IocExportError(f"sid_start must be a positive integer, got {sid_start!r}")
+    lines = ["# WickedVmSandbox IOC export -- alert-only, review before use"]
+    sid = sid_start
+    for domain in _validated_domains(summary):
+        lines.append(
+            f'alert dns any any -> any any (msg:"WickedVmSandbox IOC domain '
+            f'{domain}"; dns.query; content:"{domain}"; nocase; '
+            f'sid:{sid}; rev:1;)')
+        sid += 1
+        lines.append(
+            f'alert tls any any -> any any (msg:"WickedVmSandbox IOC TLS SNI '
+            f'{domain}"; tls.sni; content:"{domain}"; nocase; '
+            f'sid:{sid}; rev:1;)')
+        sid += 1
+    for host in _validated_hosts(summary):
+        lines.append(
+            f'alert ip any any -> {host} any (msg:"WickedVmSandbox IOC '
+            f'destination {host}"; sid:{sid}; rev:1;)')
+        sid += 1
+    return "\n".join(lines) + "\n"
+
+
+def to_stix_bundle(summary: dict[str, Any],
+                   hashes: dict[str, str] | None = None) -> dict[str, Any]:
+    """Minimal STIX 2.1 bundle (indicator objects) -- 'STIX-ish': valid
+    shape for common tooling, not a certified STIX implementation."""
+    summary = _require_summary(summary)
+    objects: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def indicator(pattern: str, name: str) -> dict[str, Any]:
+        return {"type": "indicator", "spec_version": "2.1",
+                "id": f"indicator--{uuid.uuid4()}",
+                "created": now, "modified": now, "name": name,
+                "pattern": pattern, "pattern_type": "stix",
+                "valid_from": now}
+    for domain in _validated_domains(summary):
+        objects.append(indicator(
+            f"[domain-name:value = '{domain}']", f"IOC domain {domain}"))
+    for host in _validated_hosts(summary):
+        kind = "ipv6-addr" if ":" in host else "ipv4-addr"
+        objects.append(indicator(
+            f"[{kind}:value = '{host}']", f"IOC host {host}"))
+    for algo, value in (hashes or {}).items():
+        if isinstance(value, str) and value and algo.lower() in {
+                "md5", "sha1", "sha256"}:
+            objects.append(indicator(
+                f"[file:hashes.'{algo.upper()}' = '{value}']",
+                f"Sample {algo.upper()}"))
+    return {"type": "bundle",
+            "id": f"bundle--{uuid.uuid4()}",
+            "objects": objects}
+
+
 def export(summary: dict[str, Any], dest_path: Path, fmt: str = "misp") -> Path:
     summary = _require_summary(summary)
     if fmt == "misp":
         payload = json.dumps(to_misp_event(summary), indent=2) + "\n"
-    elif fmt == "flat":
+    elif fmt == "suricata":
+        payload = to_suricata_rules(summary)
+    elif fmt == "stix":
+        payload = json.dumps(to_stix_bundle(summary), indent=2) + "\n"
+    elif fmt in ("flat", "blocklist"):
         indicators = to_flat_list(summary)
         # Zero indicators -> empty file, not a stray blank line that a
         # blocklist consumer might read as an empty indicator.
         payload = "\n".join(indicators) + ("\n" if indicators else "")
     else:
-        raise IocExportError(f"Unknown IOC export format: {fmt!r} (use 'misp' or 'flat')")
+        raise IocExportError(f"Unknown IOC export format: {fmt!r} (use 'misp', 'flat'/'blocklist', 'suricata', or 'stix')")
     dest_path = Path(dest_path)
     if dest_path.is_symlink():
         raise IocExportError(f"Refusing to write IOC export through symlink: {dest_path}")

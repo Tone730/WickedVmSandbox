@@ -107,6 +107,63 @@ def _finding(findings: list[dict], source: str, severity: str,
                      "title": title, "detail": detail})
 
 
+# MITRE ATT&CK mapping by finding keywords (defensive reporting: which
+# adversary technique a finding resembles). Best-effort labels, not
+# attribution.
+_ATTACK_MAP = [
+    (("injection", "hollowing", "remote thread"), "T1055", "Process Injection"),
+    (("keylog", "hook"), "T1056.001", "Input Capture: Keylogging"),
+    (("credential", "lsass", "mimikatz", "sekurlsa", "wallet", "login data"),
+     "T1003", "OS Credential Dumping"),
+    (("persistence", "run key", "scheduled task", "schtasks", "startup",
+      "service create", "sc create", "cron", "systemd"),
+     "T1547", "Boot or Logon Autostart Execution"),
+    (("defense", "defender", "firewall", "disable", "uac", "amsi"),
+     "T1562", "Impair Defenses"),
+    (("shadow", "vssadmin", "ransom", "encrypted"),
+     "T1490", "Inhibit System Recovery"),
+    (("download", "cradle", "downloadstring", "certutil", "bitsadmin",
+      "mshta", "lolbin"), "T1105", "Ingress Tool Transfer"),
+    (("powershell", "encodedcommand", "-enc", "invoke-expression", "iex"),
+     "T1059.001", "Command and Scripting Interpreter: PowerShell"),
+    (("anti-vm", "anti-sandbox", "anti-debug", "virtualbox", "vmware",
+      "debugger", "sandbox check", "evasion"),
+     "T1497", "Virtualization/Sandbox Evasion"),
+    (("packed", "packer", "entropy", "obfuscat", "base64"),
+     "T1027", "Obfuscated Files or Information"),
+    (("macro", "office", "document_open", "autoopen"),
+     "T1204.002", "User Execution: Malicious File"),
+    (("pdf", "javascript"), "T1204.002", "User Execution: Malicious File"),
+    (("double extension", "mismatch", "disguis", "lnk", "shortcut"),
+     "T1036", "Masquerading"),
+    (("bare ip", "http request", "domain", "dns", "tls sni", "network"),
+     "T1071", "Application Layer Protocol"),
+    (("embedded pe", "embedded file", "overlay", "carved"),
+     "T1027.009", "Obfuscated Files: Embedded Payloads"),
+    (("sleep", "timing", "delay"), "T1497.003", "Virtualization/Sandbox Evasion: Time Based Evasion"),
+    (("autorun",), "T1547.001", "Registry Run Keys / Startup Folder"),
+]
+
+
+def attack_for_finding(finding: dict) -> list[dict]:
+    text = " ".join(str(finding.get(k) or "") for k in
+                    ("title", "detail", "source")).lower()
+    out, seen = [], set()
+    for keywords, tech_id, name in _ATTACK_MAP:
+        if tech_id in seen:
+            continue
+        if any(keyword in text for keyword in keywords):
+            seen.add(tech_id)
+            out.append({"id": tech_id, "name": name})
+    return out
+
+
+def defang(value) -> str:
+    text = str(value)
+    text = text.replace("http://", "hxxp://").replace("https://", "hxxps://")
+    return text.replace(".", "[.]")
+
+
 # --------------------------------------------------------------------------
 # Input normalization
 # --------------------------------------------------------------------------
@@ -370,6 +427,47 @@ def _weigh_triage(triage: dict | None, identity: dict,
                  "Extension/type mismatch",
                  f"named like a document ({ext}) but content sniffs as {sniffed}")
         reasons.append("File extension disguises executable content.")
+
+    # Built-in detection rules (detection.py via triage). Each layer's
+    # contribution is capped so one noisy layer cannot single-handedly
+    # manufacture a "malicious" score -- that stays reserved for
+    # scanner/reputation detections. Evasion-detection findings are
+    # capped lower still: plenty of legitimate software checks its
+    # environment.
+    detection = triage.get("detection") or {}
+    det_findings = detection.get("findings") or []
+    layer_caps = {"identity": 40, "static_rules": 60, "pe_structure": 40,
+                  "scripts": 60, "container": 40, "evasion_detection": 25,
+                  "autorun": 40}
+    per_layer: dict[str, int] = {}
+    for item in det_findings:
+        if not isinstance(item, dict):
+            continue
+        layer = str(item.get("layer") or "static_rules")
+        points = item.get("score")
+        points = points if isinstance(points, int) and not isinstance(points, bool) else 0
+        per_layer[layer] = per_layer.get(layer, 0) + max(0, points)
+        detail = str(item.get("detail") or "")
+        evidence = str(item.get("evidence") or "")
+        if evidence:
+            detail = f"{detail} [{evidence}]" if detail else evidence
+        _finding(findings, f"detection:{layer}",
+                 str(item.get("severity") or "low"),
+                 str(item.get("title") or item.get("rule_id") or "detection"),
+                 detail)
+    for layer, points in per_layer.items():
+        score += min(points, layer_caps.get(layer, 40))
+    strong = [f for f in det_findings if isinstance(f, dict)
+              and f.get("severity") in ("high", "critical")]
+    for item in strong[:3]:
+        reasons.append(f"Detection rule: {item.get('title')} "
+                       f"({item.get('layer')}).")
+    techniques = detection.get("evasion_techniques") or []
+    if techniques:
+        reasons.append("Sample contains anti-VM/anti-sandbox/anti-debug "
+                       "checks: " + ", ".join(str(t) for t in techniques[:6])
+                       + " (detected, not assisted; legitimate software "
+                       "sometimes checks its environment too).")
     return score
 
 
@@ -471,9 +569,61 @@ def build_verdict(file_identity: dict | None = None,
                            "suspicious threshold; without a scanner result "
                            "that is not enough to call either way.")
 
+    # Per-layer score contributions, so the report shows WHERE the
+    # score came from instead of one opaque number.
+    layers: dict[str, dict] = {}
+    for finding in findings:
+        source = str(finding.get("source") or "unknown")
+        layer = source.split(":", 1)[1] if source.startswith("detection:") else source
+        entry = layers.setdefault(layer, {"findings": 0, "severities": {}})
+        entry["findings"] += 1
+        sev = str(finding.get("severity") or "info")
+        entry["severities"][sev] = entry["severities"].get(sev, 0) + 1
+    detection = (triage or {}).get("detection") or {}
+    for layer, points in (detection.get("layer_scores") or {}).items():
+        if layer in layers and isinstance(points, int):
+            layers[layer]["score"] = points
+    if verdict == "malicious":
+        confidence = "high"
+    elif verdict == "suspicious":
+        confidence = "medium"
+    elif verdict == "no_findings":
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    # Family/threat-name tagging from reputation sources when present.
+    family_tags: list[str] = []
+    raw_scanners = scanners or {}
+    vt_raw = raw_scanners.get("virustotal") or raw_scanners.get("vt") or {}
+    if isinstance(vt_raw, dict) and vt_raw.get("threat_label"):
+        family_tags.append(f"VirusTotal: {vt_raw['threat_label']}")
+    mb_raw = raw_scanners.get("malwarebazaar") or raw_scanners.get("mb") or {}
+    if isinstance(mb_raw, dict):
+        if mb_raw.get("signature"):
+            family_tags.append(f"MalwareBazaar: {mb_raw['signature']}")
+        for tag in (mb_raw.get("tags") or [])[:10]:
+            family_tags.append(f"MalwareBazaar tag: {tag}")
+    clam_raw = raw_scanners.get("clamav") or {}
+    if isinstance(clam_raw, dict) and clam_raw.get("signature"):
+        family_tags.append(f"ClamAV: {clam_raw['signature']}")
+    for finding in findings:
+        finding["attack"] = attack_for_finding(finding)
+    attack_techniques: dict[str, str] = {}
+    for finding in findings:
+        for tech in finding.get("attack") or []:
+            attack_techniques[tech["id"]] = tech["name"]
+
     return {
         "verdict": verdict,
+        "family_tags": family_tags,
+        "attack_techniques": [
+            {"id": tid, "name": attack_techniques[tid]}
+            for tid in sorted(attack_techniques)],
         "score": score,
+        "confidence": confidence,
+        "layers": layers,
+        "evasion_techniques": detection.get("evasion_techniques") or [],
         "reasons": reasons,
         "findings": findings,
         "file": identity,
@@ -515,6 +665,44 @@ def render_markdown(report: dict) -> str:
               "", "## Reasons", ""]
     lines += [f"- {_md_escape(r)}" for r in report.get("reasons") or []] \
         or ["- (none recorded)"]
+    if report.get("confidence"):
+        lines.insert(lines.index("## Reasons") - 1,
+                     f"- Confidence: {_md_escape(report.get('confidence'))}")
+    layers = report.get("layers") or {}
+    if layers:
+        lines += ["", "## Detection layers", "",
+                  "| Layer | Findings | Score | Severities |",
+                  "|---|---|---|---|"]
+        for layer in sorted(layers):
+            entry = layers[layer] if isinstance(layers[layer], dict) else {}
+            sevs = ", ".join(f"{k}:{v}" for k, v in
+                             sorted((entry.get("severities") or {}).items()))
+            lines.append(f"| {_md_escape(layer)} | {_md_escape(entry.get('findings'))} "
+                         f"| {_md_escape(entry.get('score', ''))} | {_md_escape(sevs)} |")
+    techniques = report.get("evasion_techniques") or []
+    if techniques:
+        lines += ["", "## Anti-VM / anti-sandbox checks detected in sample", ""]
+        lines += [f"- {_md_escape(t)}" for t in techniques]
+        lines.append("")
+        lines.append("_Detected and reported only. Legitimate software "
+                     "sometimes checks its environment; weigh with the "
+                     "other findings._")
+    if report.get("family_tags"):
+        lines += ["", "## Family / threat tags", ""]
+        lines += [f"- {_md_escape(t)}" for t in report["family_tags"]]
+    if report.get("attack_techniques"):
+        lines += ["", "## MITRE ATT&CK techniques (mapped from findings)", ""]
+        lines += [f"- {_md_escape(t.get('id'))} {_md_escape(t.get('name'))}"
+                  for t in report["attack_techniques"]
+                  if isinstance(t, dict)]
+    run_meta = report.get("run") or {}
+    timeline = run_meta.get("timeline") if isinstance(run_meta, dict) else None
+    if timeline:
+        lines += ["", "## Event timeline", ""]
+        for event in timeline:
+            if isinstance(event, dict):
+                lines.append(f"- {_md_escape(event.get('t'))} "
+                             f"{_md_escape(event.get('event'))}")
     lines += ["", "## Findings", ""]
     findings = report.get("findings") or []
     if findings:
@@ -619,6 +807,50 @@ def render_html(report: dict) -> str:
 <p>IPs</p><ul>{ips}</ul>
 <p>HTTP requests</p><ul>{http_items}</ul>"""
 
+    layers = report.get("layers") or {}
+    layer_rows = "".join(
+        f"<tr><td>{_esc(layer)}</td><td>{_esc(entry.get('findings'))}</td>"
+        f"<td>{_esc(entry.get('score', ''))}</td><td>"
+        + _esc(", ".join(f"{k}:{v}" for k, v in
+                         sorted((entry.get("severities") or {}).items())))
+        + "</td></tr>"
+        for layer, entry in sorted(layers.items()) if isinstance(entry, dict))
+    techniques = report.get("evasion_techniques") or []
+    technique_items = "".join(f"<li>{_esc(t)}</li>" for t in techniques)
+    layers_html = ""
+    if layer_rows:
+        layers_html += ("<h2>Detection layers</h2><table><thead><tr>"
+                        "<th>Layer</th><th>Findings</th><th>Score</th>"
+                        "<th>Severities</th></tr></thead><tbody>"
+                        + layer_rows + "</tbody></table>")
+    if technique_items:
+        layers_html += ("<h2>Anti-VM / anti-sandbox checks detected in "
+                        "sample</h2><ul>" + technique_items + "</ul>"
+                        "<p><em>Detected and reported only. Legitimate "
+                        "software sometimes checks its environment.</em></p>")
+
+    if report.get("family_tags"):
+        layers_html += ("<h2>Family / threat tags</h2><ul>"
+                        + "".join(f"<li>{_esc(t)}</li>"
+                                  for t in report["family_tags"])
+                        + "</ul>")
+    if report.get("attack_techniques"):
+        layers_html += ("<h2>MITRE ATT&CK techniques</h2><ul>"
+                        + "".join(f"<li>{_esc(t.get('id'))} "
+                                  f"{_esc(t.get('name'))}</li>"
+                                  for t in report["attack_techniques"]
+                                  if isinstance(t, dict))
+                        + "</ul>")
+    _run_meta = report.get("run") or {}
+    _timeline = _run_meta.get("timeline") if isinstance(_run_meta, dict) else None
+    if _timeline:
+        layers_html += ("<h2>Event timeline</h2><ul>"
+                        + "".join(f"<li>{_esc(e.get('t'))} "
+                                  f"{_esc(e.get('event'))}</li>"
+                                  for e in _timeline
+                                  if isinstance(e, dict))
+                        + "</ul>")
+
     run_html = ""
     run = report.get("run")
     if run:
@@ -639,11 +871,13 @@ def render_html(report: dict) -> str:
 <p>File: <code>{_esc(file_info.get('name') or 'unknown')}</code> &middot;
 Size: {_esc(file_info.get('size_bytes'))} bytes &middot;
 Type: {_esc(file_info.get('type') or 'unknown')} &middot;
-Score: {_esc(report.get('score'))}</p>
+Score: {_esc(report.get('score'))} &middot;
+Confidence: {_esc(report.get('confidence') or 'unknown')}</p>
 <p>SHA-256: <code>{_esc(file_info.get('sha256') or 'unknown')}</code></p>
 <p>Generated: {_esc(report.get('generated_at_utc'))}</p>
 <h2>Reasons</h2>
 <ul>{reasons}</ul>
+{layers_html}
 <h2>Findings</h2>
 <table>
 <thead><tr><th>Severity</th><th>Source</th><th>Finding</th><th>Detail</th></tr></thead>

@@ -549,15 +549,15 @@ class MenuTests(unittest.TestCase):
                 self.assertEqual(dispatched, [])
 
     def test_destroy_prompts_and_dispatches_with_yes(self):
-        # Menu order: 3 test-a-file + 6 review entries, then create/
-        # base-images/start/stop/snapshot/restore/report/destroy
-        # -> destroy is #17.
+        # Menu order: 11 test-a-file/protection + 1 PC + 6 review, then
+        # create/base-images/start/stop/snapshot/restore/report/destroy
+        # -> destroy is #26.
         _code, _out, dispatched = self.run_menu(
-            ["17", "SL-demo", "yes", "", "0"])
+            ["26", "SL-demo", "yes", "", "0"])
         self.assertEqual(dispatched, [["destroy", "SL-demo", "--yes"]])
 
     def test_destroy_declined_dispatches_nothing(self):
-        _code, out, dispatched = self.run_menu(["17", "SL-demo", "no", "0"])
+        _code, out, dispatched = self.run_menu(["26", "SL-demo", "no", "0"])
         self.assertIn("cancelled", out)
         self.assertEqual(dispatched, [])
 
@@ -584,7 +584,7 @@ class AuditLimitAndStatusCountTests(RootPatchTestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertEqual(lab_module.__version__, "1.1.0")
+        self.assertEqual(lab_module.__version__, "1.2.0")
 
 
 if __name__ == "__main__":

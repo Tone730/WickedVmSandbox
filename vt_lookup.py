@@ -130,6 +130,11 @@ def lookup_hash(sha256: str, api_key: str | None, timeout_s: int = DEFAULT_TIMEO
     if not isinstance(stats, dict):
         return {"configured": True, "found": False,
                 "error": "unexpected response shape: missing data.attributes.last_analysis_stats"}
+    classification = attributes.get("popular_threat_classification")
+    threat_label = None
+    if isinstance(classification, dict):
+        label = classification.get("suggested_threat_label")
+        threat_label = label if isinstance(label, str) and label else None
     names = attributes.get("names")
     safe_names = [n for n in names if isinstance(n, str)][:5] \
         if isinstance(names, list) else []
@@ -143,5 +148,6 @@ def lookup_hash(sha256: str, api_key: str | None, timeout_s: int = DEFAULT_TIMEO
         "harmless": _as_count(stats.get("harmless")),
         "total_engines": sum(_as_count(v) for v in stats.values()),
         "names": safe_names,
+        "threat_label": threat_label,
         "permalink": f"https://www.virustotal.com/gui/file/{digest}",
     }

@@ -5,7 +5,7 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
 
 > **Read [SECURITY.md](SECURITY.md) before running a sample.** The local controller is for ordinary application testing, not a guarantee that hostile software cannot escape. Known/high-risk malware belongs on separate physical analysis hardware.
 
-**New here?** Run `python3 lab.py setup`, then see [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.1.0 (`lab.py --version`), 45 subcommands.
+**New here? Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md)** (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.2.0 (`lab.py --version`), 55 subcommands.
 
 ## Test a file: `check` first, then `run`
 
@@ -58,6 +58,15 @@ files written, nothing submitted, no VM changed.
 
 ## What works now
 
+- **(new in 1.2.0)** Layered detection (PE/script/container/evasion-
+  detection rules, ATT&CK mapping, family tags, IOC/Sigma/YARA/Suricata
+  exports, batch check, history, carving, guest monitor, sinkhole,
+  localhost panel), protection-layer grading (`layers`), tripwire
+  containment L1/L2/L3 (`tripwire`, auto in `run`/`watch`), normal-PC
+  mode (`pc ...`, interlocked from lab mode), tuning presets (`tune`).
+  See [docs/PROTECTION_LAYERS.md](docs/PROTECTION_LAYERS.md),
+  [docs/FEATURE_COMPARISON.md](docs/FEATURE_COMPARISON.md),
+  [docs/BEST_VM.md](docs/BEST_VM.md).
 - **(new in 1.1.0)** `check` / `run` / `pcap-summary` — the test-a-file
   flow above: a no-VM malicious-findings verdict report, a one-command
   clean-VM test session ending in an evidence bundle, and a
@@ -191,7 +200,7 @@ files written, nothing submitted, no VM changed.
   samples, so one aggregate entropy number isn't the only signal before
   deciding something's worth a detonation.
 - **(new)** A one-screen dashboard (`status`) and an interactive,
-  categorized menu (`menu`) so you don't have to memorize 45 subcommands
+  categorized menu (`menu`) so you don't have to memorize 55 subcommands
   and their flags to use this day to day (the menu lists `check`/`run`/
   `pcap-summary` first and omits only `mcp-server` and `menu` itself)
   — both now color-coded (respects

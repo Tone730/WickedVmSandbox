@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -26,7 +28,11 @@ from typing import Callable, Iterable
 import audit
 import cape_client
 import clamav_scan
+import carve
 import dashboard_html
+import detection_gen
+import guest_monitor
+import detection
 import evidence
 import hardening
 import iso9660_writer
@@ -35,14 +41,17 @@ import malware_bazaar
 import network_profiles
 import notify
 import pcap_summary
+import protection
 import report_html
 import report_summary
+import sinkhole as sinkhole_module
 import triage
 import verdict
 import vt_lookup
+import web_panel
 
 ROOT = Path(__file__).resolve().parent
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -213,6 +222,17 @@ class LabConfig:
     inetsim_host: str | None = None
     inetsim_ssh_user: str = "root"
     inetsim_ssh_key: str | None = None
+    # Tripwire containment thresholds (protection.DEFAULT_TRIPWIRE).
+    # Partial overrides merge over the defaults; validated on load.
+    tripwire: dict = None  # type: ignore[assignment]
+    # Extra built-in-detection string rules:
+    # [{"id": "...", "pattern": "substring", "severity": "high",
+    #   "score": 30, "title": "..."}] -- see docs/PROTECTION_LAYERS.md.
+    detection_rules: list = None  # type: ignore[assignment]
+    # Normal-PC mode VMs live under a DIFFERENT prefix than lab VMs so
+    # panic/gc/tripwire/run (which only ever match vm_prefix) can never
+    # touch your everyday computer VM. Validated to not overlap.
+    pc_vm_prefix: str = "PC-"
 
     @classmethod
     def load(cls, path: Path, *, explicit: bool | None = None) -> "LabConfig":
@@ -318,6 +338,48 @@ class LabConfig:
                         or not math.isfinite(budget) or budget < 0):
                     fail(f"perf_budgets.{label}",
                          f"must be a non-negative number (got {budget!r})")
+
+        pc_prefix = values.get("pc_vm_prefix")
+        if not isinstance(pc_prefix, str) or not VM_PREFIX_RE.fullmatch(pc_prefix):
+            fail("pc_vm_prefix",
+                 "must be a non-empty string matching ^[A-Za-z0-9][A-Za-z0-9._-]*$ "
+                 f"(got {pc_prefix!r})")
+        if pc_prefix.startswith(prefix) or prefix.startswith(pc_prefix):
+            fail("pc_vm_prefix",
+                 "must not overlap vm_prefix (PC-mode and lab VMs must be "
+                 "impossible to confuse)")
+
+        tripwire_cfg = values.get("tripwire")
+        if tripwire_cfg is not None:
+            if not isinstance(tripwire_cfg, dict):
+                fail("tripwire", f"must be an object or null (got {tripwire_cfg!r})")
+            try:
+                protection.merge_tripwire_config(tripwire_cfg)
+            except ValueError as exc:
+                fail("tripwire", str(exc))
+
+        rules = values.get("detection_rules")
+        if rules is not None:
+            if not isinstance(rules, list):
+                fail("detection_rules", f"must be a list or null (got {rules!r})")
+            for index, rule in enumerate(rules):
+                if not isinstance(rule, dict):
+                    fail(f"detection_rules[{index}]", "must be an object")
+                for sub in rule:
+                    if sub not in {"id", "pattern", "severity", "score", "title"}:
+                        fail(f"detection_rules[{index}].{sub}", "is not a known key")
+                if not isinstance(rule.get("pattern"), str) or not rule["pattern"]:
+                    fail(f"detection_rules[{index}].pattern",
+                         "must be a non-empty string")
+                if rule.get("severity", "medium") not in {
+                        "info", "low", "medium", "high", "critical"}:
+                    fail(f"detection_rules[{index}].severity",
+                         "must be info|low|medium|high|critical")
+                score = rule.get("score", 20)
+                if isinstance(score, bool) or not isinstance(score, int) \
+                        or not 0 <= score <= 100:
+                    fail(f"detection_rules[{index}].score",
+                         "must be an integer 0..100")
 
         images = values.get("base_images")
         if images is not None:
@@ -518,7 +580,22 @@ class Lab:
         return re.findall(r'^"([^"]+)"\s+\{[^}]+\}', output, re.MULTILINE)
 
     def require_lab_vm(self, name: str) -> None:
+        if isinstance(name, str) and name.startswith(self.config.pc_vm_prefix):
+            raise LabError(
+                f"{name!r} is a normal-PC-mode VM (prefix "
+                f"{self.config.pc_vm_prefix!r}). Lab commands -- run, "
+                "tripwire, panic, destroy, gc -- never touch PC VMs. "
+                "Use `lab.py pc ...` for it, and never test samples in it.")
         require_safe_name(name, self.config.vm_prefix)
+
+    def require_pc_vm(self, name: str) -> None:
+        if isinstance(name, str) and name.startswith(self.config.vm_prefix):
+            raise LabError(
+                f"{name!r} is a disposable lab VM (prefix "
+                f"{self.config.vm_prefix!r}), not a normal-PC VM. "
+                "PC commands refuse lab VMs so the two modes can never "
+                "be confused.")
+        require_safe_name(name, self.config.pc_vm_prefix)
 
     def resolve_base_image(self, os_name: str | None) -> tuple[str | None, str | None]:
         """Look up a named base image from config.base_images. Returns
@@ -570,6 +647,8 @@ class Lab:
         if name in existing:
             raise LabError(f"VM {name!r} already exists")
 
+        if not self.vbox.dry_run:
+            self._check_template(base_vm, snapshot)
         plan = create_plan(self.config, name, base_vm, snapshot, cpus, memory,
                            network, purpose=purpose)
         cloned = False
@@ -609,6 +688,53 @@ class Lab:
                   f"{memory} MB, purpose={purpose}); nothing was created.")
         else:
             print(f"Created {name} ({profile.name}, {cpus} CPU, {memory} MB, purpose={purpose})")
+
+    def _check_template(self, base_vm: str, snapshot: str) -> None:
+        """Template immutability: warn if the base is running with a
+        network, and verify/record a hash of its configuration +
+        snapshot list so silent template changes are visible.
+        Best-effort: never blocks a clone on its own."""
+        try:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", base_vm, "--machinereadable"))
+        except LabError:
+            return
+        state = info.get("VMState", "")
+        nic = info.get("nic1", "none")
+        if state == "running" and nic not in ("none", ""):
+            print(f"WARNING: template {base_vm} [YELLOW] is RUNNING with "
+                  f"network ({nic}). Templates stay clean: never browse "
+                  "or test samples in the base -- clone first.",
+                  file=sys.stderr)
+        stable = {k: v for k, v in sorted(info.items())
+                  if k not in ("VMState", "VMStateChangeTime",
+                               "GuestAdditionsRunLevel")}
+        digest = hashlib.sha256(
+            json.dumps([base_vm, snapshot, stable],
+                       sort_keys=True).encode()).hexdigest()
+        record = ROOT / "runs" / f".template-{base_vm}.json"
+        try:
+            if record.is_file():
+                old = json.loads(record.read_text(encoding="utf-8"))
+                if old.get("sha256") != digest:
+                    print(f"WARNING: template {base_vm} changed since "
+                          f"{old.get('recorded_utc', '?')} (config/snapshot "
+                          "hash mismatch). If you updated it on purpose, "
+                          f"delete {record} to re-record; if not, "
+                          "investigate before trusting clones.",
+                          file=sys.stderr)
+                    self._log("template_changed", base_vm=base_vm)
+                    return
+            else:
+                record.parent.mkdir(exist_ok=True)
+                record.write_text(json.dumps(
+                    {"base_vm": base_vm, "snapshot": snapshot,
+                     "sha256": digest,
+                     "recorded_utc": datetime.now(
+                         timezone.utc).isoformat()}, indent=2),
+                    encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
 
     def write_manifest(self, name: str, base_vm: str, snapshot: str,
                        cpus: int, memory: int, network: str, network_profile: str | None = None,
@@ -918,6 +1044,394 @@ class Lab:
             return {"name": name, "action": "powered-off", "trigger": "state=stuck"}
         except LabError as exc:
             return {"name": name, "action": "FAILED", "trigger": "state=stuck", "detail": str(exc)}
+
+    # ------------------------------------------------------------------
+    # Protection layers + tripwire containment
+    # ------------------------------------------------------------------
+
+    def manifest_for(self, name: str) -> dict | None:
+        entries, _problems = self.manifest_scan()
+        for entry in entries:
+            if entry["name"] == name:
+                return entry["data"]
+        return None
+
+    def _secrets_in_audit(self) -> bool | None:
+        """True if any configured secret value appears verbatim in the
+        audit log (it never should -- audit.py scrubs, this verifies)."""
+        secrets = [v for v in (self.config.vt_api_key, self.config.mb_auth_key)
+                   if v]
+        cape_key = os.environ.get(self.config.cape_api_key_env or "")
+        if cape_key:
+            secrets.append(cape_key)
+        if not secrets:
+            return None
+        log_dir = ROOT / "logs"
+        if not log_dir.is_dir():
+            return False
+        for path in sorted(log_dir.glob("*.log*"))[-5:]:
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(secret in text for secret in secrets):
+                return True
+        return False
+
+    def layers_report(self, name: str | None = None,
+                      expected_profile: str | None = None,
+                      iso_path: Path | None = None,
+                      capture_armed: bool | None = None,
+                      evidence_writable: bool | None = None) -> dict:
+        """Grade every protection layer for a lab VM (or host/config
+        layers only when name is None). Live showvminfo when possible;
+        in dry-run the VM layers are honestly 'unknown'."""
+        info: dict | None = None
+        snapshot_exists: bool | None = None
+        manifest = None
+        if name is not None:
+            self.require_lab_vm(name)
+            manifest = self.manifest_for(name)
+            if not self.vbox.dry_run:
+                info = parse_machine_info(
+                    self.vbox.run("showvminfo", name, "--machinereadable"))
+                try:
+                    listing = self.vbox.run("snapshot", name, "list",
+                                            "--machinereadable", check=False)
+                    snapshot_exists = "SnapshotName" in listing
+                except LabError:
+                    snapshot_exists = None
+        try:
+            free_disk_mb = shutil.disk_usage(ROOT).free / (1024 * 1024)
+        except OSError:
+            free_disk_mb = None
+        free_ram_mb = None
+        try:
+            if hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names:
+                free_ram_mb = (os.sysconf("SC_AVPHYS_PAGES")
+                               * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024))
+        except (OSError, ValueError):
+            free_ram_mb = None
+        if evidence_writable is None:
+            evidence_writable = os.access(ROOT, os.W_OK)
+        return protection.evaluate_layers(
+            info, vm_name=name, vm_prefix=self.config.vm_prefix,
+            expected_profile=expected_profile, manifest=manifest,
+            snapshot_exists=snapshot_exists, iso_path=iso_path,
+            capture_armed=capture_armed,
+            evidence_writable=evidence_writable,
+            host_free_disk_mb=free_disk_mb, host_free_ram_mb=free_ram_mb,
+            secrets_in_audit=self._secrets_in_audit())
+
+    def tripwire(self, name: str, level: int, reason: str,
+                 iso_path: Path | None = None,
+                 evidence_dir: Path | None = None) -> dict:
+        """Tripwire containment for a disposable LAB VM. Never a PC VM.
+
+        L1 warn: audit-log + report only.
+        L2 contain: disconnect every NIC (live link-state off), then
+            pause the VM. Nothing is destroyed; you can inspect it.
+        L3 self-destruct: screenshot attempt, immediate poweroff,
+            destroy the VM, delete the staged ISO. Evidence bundle and
+            capture are preserved; the original sample is never touched.
+            Requires lab prefix AND a manifest whose name matches --
+            double-check so a typo can never destroy the wrong VM.
+        """
+        self.require_lab_vm(name)  # refuses PC VMs outright
+        if level not in (1, 2, 3):
+            raise LabError(f"tripwire level must be 1, 2, or 3 (got {level!r})")
+        actions: list[str] = []
+        if self.vbox.dry_run:
+            plan = {
+                1: "log a warning (no VM change)",
+                2: "disconnect all NICs (link-state off) and pause the VM",
+                3: "screenshot attempt, power off, destroy the VM, "
+                   "delete the staged ISO (evidence preserved)",
+            }[level]
+            print(f"DRY RUN: tripwire L{level} ({protection.level_name(level)}) "
+                  f"on {name}: would {plan}. Reason: {reason}. "
+                  "Nothing was changed.")
+            return {"vm": name, "level": level, "reason": reason,
+                    "actions": ["dry-run"], "dry_run": True}
+        if level == 3:
+            manifest = self.manifest_for(name)
+            if not manifest or manifest.get("name") != name:
+                raise LabError(
+                    f"Tripwire L3 refused: no manifest in runs/ matches "
+                    f"{name!r} exactly, so this VM cannot be proven to be "
+                    "a disposable lab VM. Nothing was destroyed. Next: "
+                    "check the VM name, or use `lab.py panic` to power "
+                    "everything off without destroying anything.")
+        info: dict = {}
+        try:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+        except LabError:
+            info = {}
+        state = info.get("VMState", "unknown")
+        if level == 1:
+            actions.append("warned (logged only)")
+        elif level == 2:
+            for index in range(1, 9):
+                mode = str(info.get(f"nic{index}", "none")).lower()
+                if mode and mode != "none":
+                    try:
+                        self.vbox.run("controlvm", name,
+                                      f"setlinkstate{index}", "off")
+                        actions.append(f"NIC{index} disconnected")
+                    except LabError as exc:
+                        actions.append(f"NIC{index} disconnect FAILED: {exc}")
+            if state == "running":
+                try:
+                    self.vbox.run("controlvm", name, "pause")
+                    actions.append("VM paused")
+                except LabError as exc:
+                    actions.append(f"pause FAILED: {exc}")
+            else:
+                actions.append(f"VM not paused (state={state})")
+        else:  # level 3, self-destruct
+            if evidence_dir is not None and state in {"running", "paused"}:
+                try:
+                    self.screenshot(name, Path(evidence_dir) / "tripwire.png")
+                    actions.append("screenshot saved")
+                except LabError as exc:
+                    actions.append(f"screenshot failed: {exc}")
+            if state in {"running", "paused", "stuck"}:
+                self.vbox.run("controlvm", name, "poweroff")
+                actions.append("powered off")
+            self.vbox.run("unregistervm", name, "--delete")
+            actions.append("VM destroyed (unregistervm --delete)")
+            manifest_path = ROOT / "runs" / f"{name}.json"
+            if manifest_path.exists():
+                manifest_path.unlink()
+                actions.append("manifest removed")
+            if iso_path is not None:
+                iso = Path(iso_path)
+                staging = (ROOT / "staging").resolve()
+                try:
+                    inside = iso.resolve().is_relative_to(staging)
+                except (OSError, RuntimeError):
+                    inside = False
+                if inside and iso.suffix.lower() == ".iso" \
+                        and iso.exists() and not iso.is_symlink():
+                    iso.chmod(0o644)
+                    iso.unlink()
+                    actions.append(f"staged ISO deleted ({iso.name})")
+                elif iso.exists():
+                    actions.append("staged ISO NOT deleted (outside staging/ "
+                                   "or not an .iso; left for you to check)")
+        self._log("tripwire", name=name, level=level,
+                  level_name=protection.level_name(level), reason=reason,
+                  actions=actions)
+        print(c_bad(f"TRIPWIRE L{level} ({protection.level_name(level)}) "
+                    f"on {name}: {reason}"))
+        for action in actions:
+            print(f"  - {action}")
+        return {"vm": name, "level": level, "reason": reason,
+                "actions": actions, "dry_run": False}
+
+    # ------------------------------------------------------------------
+    # Normal-PC mode: a persistent everyday computer VM. Separated by
+    # prefix so lab panic/gc/tripwire/run can never touch it.
+    # ------------------------------------------------------------------
+
+    def pc_create(self, args: argparse.Namespace) -> str:
+        name = args.name or "daily"
+        if not name.startswith(self.config.pc_vm_prefix):
+            name = self.config.pc_vm_prefix + name
+        self.require_pc_vm(name)
+        os_base_vm, os_snapshot = self.resolve_base_image(
+            getattr(args, "os", None))
+        base_vm = args.base_vm or os_base_vm or self.config.base_vm
+        snapshot = args.snapshot or os_snapshot or self.config.base_snapshot
+        cpus = args.cpus if getattr(args, "cpus", None) is not None else 4
+        memory = (args.memory_mb if getattr(args, "memory_mb", None)
+                  is not None else 8192)
+        validate_resources(cpus, memory, self.config)
+        network = getattr(args, "network", None) or "nat"
+        if network not in {"nat", "bridged", "none"}:
+            raise LabError("PC network must be nat (default), bridged, or none. "
+                           "Next: use nat unless you deliberately need LAN access.")
+        existing = self.vm_names()
+        if existing and base_vm not in existing:
+            raise LabError(f"Base VM {base_vm!r} does not exist. Next: create "
+                           "or import a base VM first (docs/USER_GUIDE.md).")
+        if name in existing:
+            raise LabError(f"VM {name!r} already exists. Next: start it with "
+                           f"`lab.py pc start {name}` or pick another --name.")
+        clipboard = "bidirectional" if args.clipboard else "disabled"
+        dnd = "bidirectional" if args.drag_drop else "disabled"
+        plan = [
+            # Full clone (no --options Link): a daily-driver must not
+            # depend on the base snapshot staying untouched.
+            ["clonevm", base_vm, "--name", name, "--register",
+             "--snapshot", snapshot],
+            ["modifyvm", name, "--cpus", str(cpus), "--memory", str(memory),
+             "--clipboard-mode", clipboard,
+             "--clipboard-file-transfers", clipboard,
+             "--drag-and-drop", dnd,
+             "--audio-enabled", "off" if args.no_audio else "on",
+             "--usb-ohci", "on" if args.usb else "off",
+             "--usb-ehci", "on" if args.usb else "off",
+             "--usb-xhci", "on" if args.usb else "off",
+             "--graphicscontroller", "vmsvga",
+             "--vram", "128",
+             "--accelerate-3d", "on" if args.accel_3d else "off"],
+        ]
+        if network == "nat":
+            plan.append(["modifyvm", name, "--nic1", "nat"])
+        elif network == "bridged":
+            plan.append(["modifyvm", name, "--nic1", "bridged",
+                         "--bridgeadapter1", args.bridge_adapter or ""])
+        else:
+            plan.append(["modifyvm", name, "--nic1", "none"])
+        cloned = False
+        try:
+            for command in plan:
+                self.vbox.run(*command)
+                if command and command[0] == "clonevm":
+                    cloned = True
+            if args.shared_folder:
+                folder = Path(args.shared_folder).expanduser()
+                if not self.vbox.dry_run:
+                    folder.mkdir(parents=True, exist_ok=True)
+                command = ["sharedfolder", "add", name,
+                           "--name", "exchange",
+                           "--hostpath", str(folder)]
+                if args.shared_readonly:
+                    command.append("--readonly")
+                self.vbox.run(*command)
+            if not args.no_auto_snapshot:
+                # Rollback point before first boot, always.
+                self.vbox.run("snapshot", name, "take", "pc-clean-start",
+                              "--description",
+                              "auto-snapshot before first boot (PC mode)")
+        except Exception:
+            if cloned and not self.vbox.dry_run:
+                try:
+                    self.vbox.run("unregistervm", name, "--delete")
+                except Exception:
+                    pass
+            raise
+        self._log("pc_create", name=name, base_vm=base_vm, cpus=cpus,
+                  memory_mb=memory, network=network,
+                  clipboard=bool(args.clipboard),
+                  drag_drop=bool(args.drag_drop),
+                  shared_folder=bool(args.shared_folder), usb=bool(args.usb))
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would create PC VM {name} ({cpus} CPU, "
+                  f"{memory} MB, network={network}); nothing was created.")
+        else:
+            print(c_ok(f"Created PC VM {name} ({cpus} CPU, {memory} MB, "
+                       f"network={network})."))
+            print("This is your everyday computer VM. It is NOT for "
+                  "testing suspicious files -- use `lab.py run` for those.")
+            if network == "bridged":
+                print(c_warn("WARNING: bridged networking puts this VM on "
+                             "your real LAN like a physical PC. Other "
+                             "devices can reach it. NAT is safer."))
+            if args.clipboard or args.drag_drop or args.shared_folder:
+                print(c_warn("WARNING: you enabled a host<->guest channel "
+                             "(clipboard/drag-drop/shared folder). Anything "
+                             "running in the guest can use it to reach "
+                             "those host files/text."))
+            print(f"Next: `lab.py pc start {name}`, then install Guest "
+                  "Additions inside the guest for full resolution "
+                  "(Devices menu > Insert Guest Additions CD image).")
+        return name
+
+    def pc_start(self, name: str, gui: bool = True) -> None:
+        self.require_pc_vm(name)
+        self.vbox.run("startvm", name, "--type", "gui" if gui else "headless")
+        self._log("pc_start", name=name, gui=gui)
+        print(f"Started {name} ({'GUI' if gui else 'headless'}).")
+
+    def pc_stop(self, name: str, hard: bool = False) -> None:
+        self.require_pc_vm(name)
+        # ACPI shutdown by default: a daily driver gets to close its
+        # apps properly. --hard is poweroff, still never destroy.
+        self.vbox.run("controlvm", name,
+                      "poweroff" if hard else "acpipowerbutton")
+        self._log("pc_stop", name=name, hard=hard)
+        print(f"{'Powered off' if hard else 'Sent shutdown signal to'} {name}.")
+
+    def pc_panic_stop(self, name: str) -> None:
+        """PC-mode emergency stop: power off ONLY. Never destroys,
+        never deletes snapshots or disks."""
+        self.require_pc_vm(name)
+        self.vbox.run("controlvm", name, "poweroff")
+        self._log("pc_panic_stop", name=name)
+        print(c_warn(f"Emergency-stopped {name} (powered off; VM, disk, "
+                     "and snapshots untouched)."))
+
+    def pc_snapshot(self, name: str, label: str | None = None) -> str:
+        self.require_pc_vm(name)
+        label = label or f"pre-install-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        self.vbox.run("snapshot", name, "take", label,
+                      "--description", "PC-mode rollback point")
+        self._log("pc_snapshot", name=name, label=label)
+        print(f"Snapshot {label!r} taken on {name}. Roll back any time "
+              f"with: lab.py pc restore {name} {label}")
+        return label
+
+    def pc_restore(self, name: str, label: str) -> None:
+        self.require_pc_vm(name)
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") in {"running", "paused"}:
+                raise LabError(
+                    f"Stop {name} first (`lab.py pc stop {name}`), then "
+                    "restore. Restoring a running PC would lose its "
+                    "current session without warning.")
+        self.vbox.run("snapshot", name, "restore", label)
+        self._log("pc_restore", name=name, label=label)
+        print(f"Restored {name} to snapshot {label!r}.")
+
+    def pc_status(self, name: str) -> dict:
+        self.require_pc_vm(name)
+        if self.vbox.dry_run:
+            print(f"DRY RUN: would show status for PC VM {name}; "
+                  "cannot query VirtualBox in dry-run.")
+            return {"name": name, "dry_run": True}
+        info = parse_machine_info(
+            self.vbox.run("showvminfo", name, "--machinereadable"))
+        snapshots = [v for k, v in info.items()
+                     if re.fullmatch(r"SnapshotName(-\d+)?", k)]
+        shared = [v for k, v in info.items()
+                  if re.fullmatch(r"SharedFolderNameMachineMapping\d+", k)]
+        status = {
+            "name": name,
+            "state": info.get("VMState", "unknown"),
+            "cpus": info.get("cpus"), "memory_mb": info.get("memory"),
+            "nic1": info.get("nic1"),
+            "clipboard": info.get("clipboard-mode") or info.get("clipboard"),
+            "drag_and_drop": info.get("drag-and-drop") or info.get("dragAndDrop"),
+            "shared_folders": shared,
+            "snapshots": snapshots,
+        }
+        print(f"{name}: state={status['state']} cpus={status['cpus']} "
+              f"memory={status['memory_mb']}MB nic={status['nic1']}")
+        print(f"  clipboard={status['clipboard']} "
+              f"drag-and-drop={status['drag_and_drop']} "
+              f"shared folders={shared or 'none'}")
+        print(f"  snapshots: {', '.join(snapshots) or 'none'}")
+        exposed = []
+        if status["nic1"] == "bridged":
+            exposed.append("bridged network (VM is on your real LAN)")
+        if str(status["clipboard"]).lower() not in {"disabled", "none", ""}:
+            exposed.append("clipboard shared with host")
+        if str(status["drag_and_drop"]).lower() not in {"disabled", "none", ""}:
+            exposed.append("drag-and-drop shared with host")
+        if shared:
+            exposed.append(f"shared folder(s): {', '.join(shared)}")
+        if exposed:
+            print(c_warn("  Exposed to host/LAN: " + "; ".join(exposed)))
+        else:
+            print(c_ok("  No host channels exposed (NAT/none network, "
+                       "clipboard/drag-drop off, no shared folders)."))
+        return status
+
 
     def report(self, name: str) -> Path:
         self.require_lab_vm(name)
@@ -1349,7 +1863,8 @@ def cmd_quarantine(file_path: Path, keep: bool, note: str, dry_run: bool = False
 
 
 def _stage_sample_iso(source: Path, staging_root: Path,
-                      name: str | None) -> tuple[Path, str]:
+                      name: str | None,
+                      extra_files: list | None = None) -> tuple[Path, str]:
     """Build a genuine read-only ISO9660/Joliet image containing the
     sample (under its original name, or `name` if given) plus a README
     manifest with hashes, and place it in staging_root.
@@ -1376,7 +1891,7 @@ def _stage_sample_iso(source: Path, staging_root: Path,
             iso_path = staging_root / f"{stem}-{digest}-{counter}.iso"
             counter += 1
     try:
-        if sample_name == source.name:
+        if sample_name == source.name and not extra_files:
             iso9660_writer.build_sample_iso(source, iso_path)
         else:
             readme = (
@@ -1386,10 +1901,16 @@ def _stage_sample_iso(source: Path, staging_root: Path,
                 f"Size: {source.stat().st_size} bytes\r\n"
                 f"SHA-256: {evidence.sha256_file(source)}\r\n"
                 "This disc is read-only. Copy the sample to the guest "
-                "desktop before running it.\r\n")
-            iso9660_writer.build_iso(
-                [(sample_name, source), ("README.TXT", readme.encode())],
-                iso_path)
+                "desktop before running it.\r\n"
+                + ("Also on this disc: wicked-monitor.ps1 / "
+                   "wicked-monitor.sh -- optional guest monitor "
+                   "(process/file/registry/network log). Run it in the "
+                   "guest BEFORE the sample if you want that log; "
+                   "nothing auto-runs.\r\n" if extra_files else ""))
+            entries = [(sample_name, source),
+                       ("README.TXT", readme.encode())]
+            entries.extend(extra_files or [])
+            iso9660_writer.build_iso(entries, iso_path)
     except (iso9660_writer.IsoWriteError, OSError) as exc:
         raise LabError(f"Could not build sample ISO: {exc}") from exc
     try:
@@ -1415,7 +1936,9 @@ def cmd_stage_iso(staging_root: Path, source: Path, name: str | None,
 
 
 def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool,
-              max_checks: int | None) -> int:
+              max_checks: int | None, tripwire_on: str | None = None,
+              tripwire_level: int = 2, capture_file: Path | None = None,
+              network_profile: str | None = None) -> int:
     """Poll loop around Lab.auto_panic_check -- see that method's docstring
     for exactly what 'stuck' does and does not mean. Ctrl+C exits cleanly
     without changing anything; this never raises on a transient VBoxManage
@@ -1431,10 +1954,14 @@ def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool,
                                    or not isinstance(max_checks, int)
                                    or max_checks < 1):
         raise LabError(f"--max-checks must be a positive integer (got {max_checks!r})")
+    if tripwire_level not in (2, 3):
+        raise LabError("--tripwire-level must be 2 (contain) or 3 (self-destruct)")
     if lab.vbox.dry_run:
         print(f"DRY RUN: would watch {name} every {interval}s"
               + (" with auto-panic ON (power off if it becomes 'stuck')"
                  if auto_panic else " (reporting only)")
+              + (f" and tripwire armed on {tripwire_on!r} at level "
+                 f"{tripwire_level}" if tripwire_on else "")
               + "; nothing was polled or changed.")
         return 0
     checks = 0
@@ -1458,6 +1985,48 @@ def cmd_watch(lab: "Lab", name: str, interval: float, auto_panic: bool,
                     # exactly as the docstring promises.
                     info = {"name": name, "action": "error", "detail": str(exc)}
             checks += 1
+            if tripwire_on:
+                signals: dict = {"network_profile": network_profile}
+                state = info.get("state")
+                if state:
+                    signals["vm_state"] = state
+                if capture_file is not None and capture_file.is_file() \
+                        and capture_file.stat().st_size:
+                    try:
+                        summary = pcap_summary.summarize_pcap(capture_file)
+                        signals["domains"] = summary.get("domains") or []
+                        signals["dns_names"] = [
+                            q.get("name") for q in
+                            summary.get("dns_queries") or []
+                            if isinstance(q, dict)]
+                        signals["external_ips"] = [
+                            ip for ip in summary.get("ips") or []
+                            if _is_external_ip(ip)]
+                        signals["packet_count"] = summary.get("packet_count")
+                    except (ValueError, OSError):
+                        pass
+                cfg = protection.merge_tripwire_config(lab.config.tripwire)
+                events = protection.evaluate_signals(signals, cfg)
+                wanted = {
+                    "stuck": {"state_change"},
+                    "state-change": {"state_change"},
+                    "egress": {"isolated_egress"},
+                    "dga": {"dga"},
+                    "network-threshold": {"network_threshold"},
+                    "any": None,
+                }.get(tripwire_on)
+                hits = [e for e in events
+                        if wanted is None or e["trigger"] in wanted]
+                hits = [e for e in hits if e["level"] >= 2]
+                if hits:
+                    hit = hits[0]
+                    level = max(tripwire_level, hit["level"])
+                    print(c_bad(f"Tripwire trigger {hit['trigger']}: "
+                                f"{hit['reason']}"))
+                    lab.tripwire(name, level,
+                                 f"watch tripwire ({hit['trigger']}): "
+                                 f"{hit['reason']}")
+                    return 2
             timestamp = datetime.now().strftime("%H:%M:%S")
             if info["action"] == "powered-off":
                 print(c_bad(f"[{timestamp}] {name}: state=stuck -- auto-panic powered it off."))
@@ -1581,20 +2150,42 @@ def _collect_scanners(config: LabConfig, file_path: Path, digest: str, *,
     return scanners
 
 
+def _hash_cache() -> detection.HashCache:
+    return detection.HashCache(ROOT / "reports" / ".hash-cache.json")
+
+
 def _analyze_file(config: LabConfig, file_path: Path, *, use_clamav: bool,
                   use_vt: bool, use_mb: bool,
-                  yara_rules: Path | None = None) -> tuple[dict, dict, str]:
+                  yara_rules: Path | None = None,
+                  use_cache: bool = True) -> tuple[dict, dict, str]:
     """Static triage + scanners for one file. Returns
-    (triage_result, scanners, sha256)."""
+    (triage_result, scanners, sha256). Scanner results are cached by
+    SHA-256 (reports/.hash-cache.json, 30-day TTL) so re-checking the
+    same file doesn't burn VirusTotal quota; --no-cache bypasses."""
     try:
-        result = triage.triage_file(file_path, yara_rules)
+        result = triage.triage_file(file_path, yara_rules,
+                                    custom_rules=config.detection_rules)
         digest = evidence.sha256_file(file_path)
     except (triage.TriageError, FileNotFoundError, OSError) as exc:
         raise LabError(str(exc)) from exc
     result["sha256"] = digest
+    cache = _hash_cache() if use_cache else None
+    if cache is not None:
+        cached = cache.get(digest)
+        if cached and isinstance(cached.get("scanners"), dict):
+            scanners = dict(cached["scanners"])
+            scanners["_cache"] = {"status": "skipped",
+                                  "detail": "scanner results from hash cache"}
+            return result, scanners, digest
     scanners = _collect_scanners(config, file_path, digest,
                                  use_clamav=use_clamav, use_vt=use_vt,
                                  use_mb=use_mb)
+    if cache is not None:
+        try:
+            cache.put(digest, {"scanners": scanners,
+                               "file_name": file_path.name})
+        except OSError:
+            pass  # cache is an optimization, never a failure mode
     return result, scanners, digest
 
 
@@ -1611,9 +2202,50 @@ def _print_verdict(report: dict, bundle_dir: Path) -> None:
     print(f"         {bundle_dir / 'report.json'}")
 
 
+def _write_ioc_exports(report: dict, bundle: Path) -> list[str]:
+    """Blocklist + Suricata + STIX + Sigma + YARA artifacts in bundle.
+    Best-effort: export failure never kills the report."""
+    written: list[str] = []
+    network = report.get("network") or {}
+    detection_result = (report.get("triage") or {}).get("detection") or {}
+    indicators = detection_result.get("indicators") or {}
+    domains = sorted(set(network.get("domains") or [])
+                     | set(indicators.get("domains") or []))
+    hosts = sorted({ip for ip in (network.get("ips") or [])
+                    if _is_external_ip(ip)}
+                   | {ip for ip in (indicators.get("ips") or [])
+                      if _is_external_ip(ip)})
+    summary = {"network_domains": domains, "network_hosts": hosts}
+    hashes = {k: report["file"].get(k) for k in ("md5", "sha1", "sha256")
+              if report.get("file", {}).get(k)}
+    try:
+        ioc_export.export(summary, bundle / "blocklist.txt", fmt="blocklist")
+        written.append("blocklist.txt")
+        ioc_export.export(summary, bundle / "suricata.rules", fmt="suricata")
+        written.append("suricata.rules")
+        stix = ioc_export.to_stix_bundle(summary, hashes=hashes)
+        (bundle / "stix.json").write_text(
+            json.dumps(stix, indent=2) + "\n", encoding="utf-8")
+        written.append("stix.json")
+    except (ioc_export.IocExportError, OSError):
+        pass
+    try:
+        paths = detection_gen.write_detection_bundle(report, bundle)
+        written.extend(Path(v).name for v in paths.values())
+    except (OSError, ValueError):
+        pass
+    return written
+
+
+def _timeline_event(events: list, label: str) -> None:
+    events.append({"t": datetime.now(timezone.utc).isoformat(),
+                   "event": label})
+
+
 def cmd_check(config: LabConfig, file_path: Path, out_dir: Path | None,
               use_clamav: bool, use_vt: bool, use_mb: bool,
-              yara_rules: Path | None = None, dry_run: bool = False) -> int:
+              yara_rules: Path | None = None, dry_run: bool = False,
+              use_cache: bool = True, carve_payloads: bool = False) -> int:
     """Malicious-findings verdict report for a file, no VM involved:
     static triage + ClamAV (local) + VirusTotal/MalwareBazaar hash
     lookups when configured/selected. Never executes the file."""
@@ -1627,19 +2259,40 @@ def cmd_check(config: LabConfig, file_path: Path, out_dir: Path | None,
         raise LabError(f"No such file: {file_path}")
     triage_result, scanners, digest = _analyze_file(
         config, file_path, use_clamav=use_clamav, use_vt=use_vt,
-        use_mb=use_mb, yara_rules=yara_rules)
+        use_mb=use_mb, yara_rules=yara_rules, use_cache=use_cache)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    bundle = out_dir or (ROOT / "reports" / f"check-{digest[:12]}-{stamp}")
+    bundle.mkdir(parents=True, exist_ok=True)
+    carved: list[dict] = []
+    if carve_payloads:
+        try:
+            data = file_path.read_bytes()[:64 * 1024 * 1024]
+            carved = carve.carve_payloads(
+                data, ROOT / "quarantine" / f"carved-{digest[:12]}")
+            carved = carve.analyze_carved(carved)
+        except (OSError, ValueError) as exc:
+            print(c_warn(f"  carving failed: {exc}"))
+    timeline: list[dict] = []
+    _timeline_event(timeline, "static check started (file not executed)")
+    _timeline_event(timeline, "triage + scanners finished")
     report = verdict.build_verdict(
         file_identity={"name": file_path.name,
                        "size": file_path.stat().st_size, "sha256": digest},
         triage=triage_result, scanners=scanners,
-        run_metadata={"mode": "check (no VM, file not executed)"})
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    bundle = out_dir or (ROOT / "reports" / f"check-{digest[:12]}-{stamp}")
+        run_metadata={"mode": "check (no VM, file not executed)",
+                      "timeline": timeline,
+                      "carved_payloads": carved})
     verdict.write_report_bundle(report, bundle)
+    exports = _write_ioc_exports(report, bundle)
+    if exports:
+        print(f"  IOC/detection exports: {', '.join(exports)}")
+    if carved:
+        print(f"  Carved {len(carved)} payload(s) to quarantine staging "
+              "(never executed; see report).")
     audit_log().log("check", sha256=digest, verdict=report["verdict"],
                     score=report["score"], bundle=str(bundle))
     _print_verdict(report, bundle)
-    return 0
+    return 2 if report["verdict"] == "malicious" else 0
 
 
 def cmd_pcap_summary(pcap_path: Path, as_json: bool,
@@ -1661,6 +2314,134 @@ def cmd_pcap_summary(pcap_path: Path, as_json: bool,
     return 0
 
 
+def _is_external_ip(value) -> bool:
+    try:
+        address = ipaddress.ip_address(str(value))
+    except ValueError:
+        return False
+    return not (address.is_private or address.is_loopback
+                or address.is_link_local or address.is_multicast
+                or address.is_reserved or address.is_unspecified)
+
+
+def _wait_with_tripwire(lab: "Lab", config: LabConfig, vm_name: str,
+                        timeout: int, pcap_path: Path | None,
+                        profile_name: str | None, bundle: Path,
+                        iso_path: Path | None,
+                        screenshot_interval: int = 30,
+                        timeline: list | None = None) -> dict:
+    """Wait while the user tests in the guest, polling tripwire
+    signals. Capture is summarized from a snapshot COPY of the growing
+    pcap (VirtualBox keeps writing the original; the summarizer
+    tolerates a truncated final record). Honest limit: polling is
+    interval-based, not live inspection -- a burst between polls is
+    seen at the next poll, and L2/L3 act then, not instantly."""
+    cfg = protection.merge_tripwire_config(config.tripwire)
+    result: dict = {"events": [], "executed_level": 0}
+    if not cfg["enabled"]:
+        tripwire_result = _wait_with_tripwire(
+            lab, config, vm_name, timeout,
+            pcap_path if capture_on else None, profile_name,
+            bundle, iso_path,
+            screenshot_interval=getattr(args, "screenshot_interval", 30),
+            timeline=timeline)
+        return result
+    import threading
+    done = threading.Event()
+
+    def _reader() -> None:
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        done.set()
+
+    if sys.stdin.isatty():
+        threading.Thread(target=_reader, daemon=True).start()
+    started = time.monotonic()
+    deadline = started + timeout if timeout else None
+    warned: set[str] = set()
+    last_shot = 0.0
+    shot_count = 0
+    while not done.is_set():
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            events = protection.evaluate_signals(
+                {"timeout_exceeded": True}, cfg)
+            result["events"].extend(events)
+            break
+        wait_s = cfg["poll_interval_s"]
+        if remaining is not None:
+            wait_s = min(wait_s, max(0.05, remaining))
+        if done.wait(wait_s):
+            break
+        # Screenshot timeline: periodic guest screenshots into the
+        # bundle so the report shows what happened over time.
+        elapsed = time.monotonic() - started
+        if screenshot_interval and elapsed - last_shot >= screenshot_interval:
+            last_shot = elapsed
+            shot_count += 1
+            try:
+                dest = bundle / "screenshots" / f"shot-{int(elapsed):04d}s.png"
+                lab.screenshot(vm_name, dest)
+                if timeline is not None:
+                    _timeline_event(timeline, f"screenshot {dest.name}")
+            except LabError:
+                pass
+        signals: dict = {"network_profile": profile_name}
+        try:
+            info = parse_machine_info(
+                lab.vbox.run("showvminfo", vm_name, "--machinereadable"))
+            signals["vm_state"] = info.get("VMState")
+        except LabError:
+            pass
+        if pcap_path is not None and pcap_path.is_file():
+            size = pcap_path.stat().st_size
+            signals["capture_bytes"] = size
+            signals["capture_elapsed_s"] = max(
+                1.0, time.monotonic() - started)
+            if 0 < size <= 256 * 1024 * 1024:
+                poll_copy = bundle / ".capture-poll.pcap"
+                try:
+                    shutil.copyfile(pcap_path, poll_copy)
+                    summary = pcap_summary.summarize_pcap(poll_copy)
+                    signals["domains"] = summary.get("domains") or []
+                    signals["dns_names"] = [
+                        q.get("name") for q in
+                        summary.get("dns_queries") or []
+                        if isinstance(q, dict)]
+                    signals["external_ips"] = [
+                        ip for ip in summary.get("ips") or []
+                        if _is_external_ip(ip)]
+                    signals["packet_count"] = summary.get("packet_count")
+                except (ValueError, OSError):
+                    pass
+                finally:
+                    poll_copy.unlink(missing_ok=True)
+        events = protection.evaluate_signals(signals, cfg)
+        for event in events:
+            if event["level"] == 1:
+                if event["trigger"] not in warned:
+                    warned.add(event["trigger"])
+                    result["events"].append(event)
+                    print(c_warn(f"  Tripwire L1 (warn): {event['reason']}"))
+                continue
+            result["events"].append(event)
+            if timeline is not None:
+                _timeline_event(timeline, f"tripwire L{event['level']} "
+                                          f"{event['trigger']}")
+            print(c_bad(f"  Tripwire trigger {event['trigger']}: "
+                        f"{event['reason']}"))
+            outcome = lab.tripwire(
+                vm_name, event["level"],
+                f"run tripwire ({event['trigger']}): {event['reason']}",
+                iso_path=iso_path, evidence_dir=bundle)
+            result["executed_level"] = event["level"]
+            result["outcome"] = outcome
+            return result
+    return result
+
+
 def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
     """One-command sandbox test run: triage + scanners, clone a clean
     lab VM, harden it, attach the sample on a read-only ISO, boot it,
@@ -1679,9 +2460,16 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
                        "seconds (0 = wait for Enter)")
     vm_name = args.name or (
         f"{config.vm_prefix}run-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    if vm_name.startswith(config.pc_vm_prefix):
+        raise LabError(
+            f"{vm_name!r} is a PC-mode VM name. Samples are only ever "
+            "tested in disposable lab VMs. Next: drop --name (a lab VM "
+            "is created for you) or use an SL- name.")
     if not vm_name.startswith(config.vm_prefix):
         vm_name = config.vm_prefix + vm_name
     lab.require_lab_vm(vm_name)
+    tripwire_cfg = protection.merge_tripwire_config(config.tripwire)
+    profile_name = args.network or config.default_network
     if args.dry_run:
         print("DRY RUN: would run this sandbox test plan; nothing was "
               "scanned, created, attached, started, or written:")
@@ -1703,7 +2491,14 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
                          "Restore the clean snapshot if the clone has one, "
                          "otherwise stop and keep the VM"),
                 "9. Summarize the capture and write the evidence bundle "
-                "(report.json/html/md) with the verdict"):
+                "(report.json/html/md) with the verdict",
+                "Protection layers are graded before boot (FAIL blocks "
+                "the run unless --i-understand-the-risk); tripwire "
+                "polls capture/VM state while you test and can contain "
+                "(L2 disconnect+pause) or self-destruct (L3 destroy "
+                "the lab VM, evidence preserved). A malicious "
+                "pre-flight verdict blocks boot unless "
+                "--i-understand-the-risk."):
             print(f"  {step}")
         return 0
     if not file_path.is_file():
@@ -1720,18 +2515,38 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
     vm_started = False
     error: str | None = None
     cleanup_notes: list[str] = []
+    iso_path: Path | None = None
+    tripwire_result: dict = {"events": [], "executed_level": 0}
+    layers_grade: str | None = None
+    timeline: list[dict] = []
+    _timeline_event(timeline, "run started")
     try:
         print(c_bold(f"[1/6] Checking {file_path.name} before it goes near a VM..."))
         triage_result, scanners, digest = _analyze_file(
             config, file_path, use_clamav=not args.no_clamav,
             use_vt=not args.no_vt_lookup, use_mb=args.mb_lookup,
-            yara_rules=args.yara_rules)
+            yara_rules=args.yara_rules,
+            use_cache=not getattr(args, "no_cache", False))
         pre = verdict.build_verdict(
             file_identity={"name": file_path.name,
                            "size": file_path.stat().st_size, "sha256": digest},
             triage=triage_result, scanners=scanners)
+        _timeline_event(timeline, f"pre-flight verdict {pre['verdict']}")
         print(f"  Pre-flight verdict: {pre['verdict']} (score {pre['score']})"
               " -- it still only ever runs inside the VM.")
+        if pre["verdict"] == "malicious" and tripwire_cfg["enabled"]:
+            action = tripwire_cfg["malicious_verdict_action"]
+            if action == "block" and not args.i_understand_the_risk:
+                raise LabError(
+                    "Pre-flight verdict is MALICIOUS and tripwire policy "
+                    "blocks booting it. The report bundle will still be "
+                    "written. Next: only re-run with "
+                    "--i-understand-the-risk if you deliberately want "
+                    "to detonate a known-malicious sample in the "
+                    "disposable VM, or use `lab.py check` only.")
+            if action == "warn":
+                print(c_warn("  WARNING: known-malicious sample; tripwire "
+                             "policy is warn-only for this run."))
         if bundle is None:
             bundle = ROOT / "reports" / f"run-{stamp}-{digest[:8]}"
         bundle.mkdir(parents=True, exist_ok=True)
@@ -1748,14 +2563,50 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
             print(c_bold("[3/6] Hardening VM fingerprints..."))
             lab.harden(vm_name, None, paravirt="none", show_gaps=False)
         print(c_bold("[4/6] Building sample ISO and attaching it as the DVD drive..."))
+        extra_files = [
+            ("wicked-monitor.ps1",
+             guest_monitor.powershell_monitor_script().encode()),
+            ("wicked-monitor.sh",
+             guest_monitor.bash_monitor_script().encode()),
+        ]
         iso_path, sample_name = _stage_sample_iso(
-            file_path, ROOT / "staging", None)
+            file_path, ROOT / "staging", None, extra_files=extra_files)
+        _timeline_event(timeline, "sample ISO built + attached")
         lab.attach_iso(vm_name, iso_path)
+
+        print(c_bold("Grading protection layers before boot..."))
+        layers = lab.layers_report(
+            vm_name, expected_profile=profile_name, iso_path=iso_path,
+            capture_armed=not args.no_capture,
+            evidence_writable=os.access(bundle, os.W_OK)
+            if bundle else None)
+        layers_grade = layers["grade"]
+        for layer in layers["layers"]:
+            if layer["status"] in {"warn", "fail"}:
+                paint = c_bad if layer["status"] == "fail" else c_warn
+                print(paint(f"  {layer['status'].upper()} {layer['name']}: "
+                            f"{layer['detail']}"))
+                if layer.get("fix"):
+                    print(f"        fix: {layer['fix']}")
+        print(f"  Layers grade: {layers_grade} "
+              f"({layers['fails']} fail, {layers['warns']} warn)")
+        # Host-resource pressure warns but does not block: small hosts
+        # can still run a short test, and the user sees the warning.
+        blocking = [layer for layer in layers["layers"]
+                    if layer["status"] == "fail"
+                    and layer["name"] != "host_resources"]
+        if blocking and not args.i_understand_the_risk:
+            raise LabError(
+                "Protection layer FAIL(s) above -- refusing to boot. "
+                "Next: apply the fix hints, or re-run with "
+                "--i-understand-the-risk only if you understand exactly "
+                "which layer is open.")
 
         print(c_bold(f"[5/6] Starting {vm_name} "
                      f"({'headless' if args.headless else 'GUI'})..."))
         lab.start(vm_name, gui=not args.headless)
         vm_started = True
+        _timeline_event(timeline, "VM booted")
         if not args.no_capture:
             pcap_path = bundle / "capture.pcap"
             try:
@@ -1765,9 +2616,21 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
                 cleanup_notes.append(f"packet capture could not start: {exc}")
                 print(c_warn(f"  WARNING: capture did not start ({exc}); "
                              "continuing without it."))
+        guest_os = getattr(args, "guest_os", None) or (
+            "linux" if (args.os or "").lower() in
+            {"ubuntu", "debian", "linux", "fedora", "arch"} else "windows")
         print(c_bold("\nVM is up. To test the file:"))
-        print(f"  In the guest, open the DVD drive, copy {sample_name!r} "
-              "to the desktop, and run/test it there.")
+        if guest_os == "linux":
+            print(f"  In the guest, mount/open the DVD, copy {sample_name!r} "
+                  "to ~/Desktop, chmod +x if needed, and run it there.")
+            print("  Optional monitor first: bash wicked-monitor.sh "
+                  "(writes wicked-monitor-log.json).")
+        else:
+            print(f"  In the guest, open the DVD drive, copy {sample_name!r} "
+                  "to the desktop, and run/test it there.")
+            print("  Optional monitor first (PowerShell): "
+                  ".\\wicked-monitor.ps1 -DurationSeconds 300")
+        print("  " + guest_monitor.monitor_instructions(guest_os))
         print("  It cannot reach your host files; the disc is read-only "
               "and nothing comes back out.")
         if timeout == 0:
@@ -1782,7 +2645,8 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
         error = str(exc)
     finally:
         print(c_bold("[6/6] Stopping VM and building the report..."))
-        if vm_started:
+        executed = tripwire_result.get("executed_level", 0)
+        if vm_started and executed < 3:
             if bundle is not None:
                 try:
                     lab.screenshot(vm_name, bundle / "screenshot.png")
@@ -1794,12 +2658,20 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
                 except LabError as exc:
                     cleanup_notes.append(f"capture-stop failed: {exc}")
                 capture_on = False
-            try:
-                lab.stop(vm_name, hard=True)
-            except LabError as exc:
-                cleanup_notes.append(f"VM power-off failed: {exc}")
+            if executed == 0:
+                try:
+                    lab.stop(vm_name, hard=True)
+                except LabError as exc:
+                    cleanup_notes.append(f"VM power-off failed: {exc}")
         disposition = "not created"
-        if vm_created:
+        if executed == 3:
+            disposition = ("self-destructed by tripwire L3 (VM destroyed, "
+                           "evidence bundle + capture preserved)")
+        elif executed == 2:
+            disposition = ("contained by tripwire L2 (NICs disconnected, "
+                           "VM paused for inspection; resume or destroy "
+                           "it manually when done)")
+        elif vm_created:
             if args.destroy:
                 try:
                     lab.destroy(vm_name, confirmed=True)
@@ -1835,11 +2707,21 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
             run_metadata={"mode": "run (tested inside VM)", "vm": vm_name,
                           "vm_disposition": disposition,
                           "error": error, "cleanup_notes": cleanup_notes,
-                          "capture": str(pcap_path) if pcap_path else None})
+                          "capture": str(pcap_path) if pcap_path else None,
+                          "network_profile": profile_name,
+                          "layers_grade": layers_grade,
+                          "tripwire_events": tripwire_result.get("events"),
+                          "tripwire_executed_level":
+                              tripwire_result.get("executed_level", 0),
+                          "timeline": timeline})
+        _timeline_event(timeline, f"VM disposition: {disposition}")
         verdict.write_report_bundle(report, bundle)
+        _write_ioc_exports(report, bundle)
         audit_log().log("run", vm=vm_name, sha256=digest or None,
                         verdict=report["verdict"], score=report["score"],
-                        bundle=str(bundle), error=error)
+                        bundle=str(bundle), error=error,
+                        tripwire_level=tripwire_result.get(
+                            "executed_level", 0))
         print(f"  VM: {vm_name} -- {disposition}")
         for note in cleanup_notes:
             print(c_warn(f"  NOTE: {note}"))
@@ -1869,6 +2751,550 @@ def _wait_for_user(timeout: int) -> None:
 
     threading.Thread(target=_reader, daemon=True).start()
     done.wait(timeout if timeout else None)
+
+
+def cmd_layers(lab: "Lab", config: LabConfig, name: str | None,
+               network: str | None, as_json: bool,
+               dry_run: bool = False) -> int:
+    """Grade every protection layer. With a VM name: live showvminfo
+    checks. Without: host/config layers only. Exit 2 if any layer
+    FAILs, so scripts can gate on it."""
+    if name and not name.startswith(config.vm_prefix) \
+            and not name.startswith(config.pc_vm_prefix):
+        name = config.vm_prefix + name
+    if name and name.startswith(config.pc_vm_prefix):
+        # PC mode: show what's exposed to the host instead of lab layers.
+        lab.require_pc_vm(name)
+        status = lab.pc_status(name)
+        if as_json:
+            print(json.dumps(status, indent=2, default=str))
+        return 0
+    report = lab.layers_report(name, expected_profile=network)
+    if as_json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        title = f"Protection layers for {name}" if name else \
+            "Protection layers (host/config only -- pass a VM name for live checks)"
+        print(c_bold(title))
+        for layer in report["layers"]:
+            status = layer["status"]
+            paint = {"pass": c_ok, "warn": c_warn, "fail": c_bad}.get(
+                status, c_dim)
+            print(f"  {paint(status.upper().ljust(7))} {layer['name']}: "
+                  f"{layer['detail']}")
+            if status in {"warn", "fail"} and layer.get("fix"):
+                print(f"          fix: {layer['fix']}")
+        print(f"Grade: {report['grade']} "
+              f"({report['fails']} fail, {report['warns']} warn, "
+              f"{report.get('unknowns', 0)} unknown)")
+    return 2 if report["fails"] else 0
+
+
+def cmd_tripwire(lab: "Lab", name: str, level: int, yes: bool,
+                 reason: str, dry_run: bool = False) -> int:
+    if not name.startswith(lab.config.vm_prefix) \
+            and not name.startswith(lab.config.pc_vm_prefix):
+        name = lab.config.vm_prefix + name
+    lab.require_lab_vm(name)  # PC VMs refused here, always
+    if level == 3 and not yes and not dry_run:
+        raise LabError(
+            "Tripwire L3 destroys the VM permanently. Next: re-run with "
+            "--yes if that is really what you want, or use --level 2 to "
+            "disconnect + pause it for inspection instead.")
+    result = lab.tripwire(name, level, reason or "manual tripwire command")
+    return 0
+
+
+def cmd_tools(config: LabConfig) -> int:
+    """Which built-in/external scanners are available, configured, or
+    missing -- with install hints. Read-only."""
+    rows: list[tuple[str, str, str]] = []
+    rows.append(("Built-in detection rules", "available",
+                 "PE/script/container/evasion-detection layers, always on"))
+    rows.append(("PCAP summarizer", "available", "lab.py pcap-summary"))
+    rows.append(("ISO builder", "available", "stage-iso / transfer-in / run"))
+    clam = shutil.which("clamscan")
+    rows.append(("ClamAV (clamscan)",
+                 "available" if clam else "missing",
+                 clam or "install: Windows: clamav.net installer; "
+                         "Linux: apt install clamav; macOS: brew install clamav"))
+    yara = shutil.which("yara")
+    rows.append(("YARA",
+                 "available" if yara else "missing",
+                 yara or "optional; install yara, then pass --yara-rules DIR"))
+    olevba = shutil.which("olevba")
+    rows.append(("oletools (olevba)",
+                 "available" if olevba else "missing",
+                 olevba or "optional macro analysis; pip install oletools"))
+    yr = shutil.which("yr")
+    rows.append(("YARA-X (yr)",
+                 "available" if yr else "missing",
+                 yr or "optional modern YARA; github.com/VirusTotal/yara-x"))
+    rows.append(("Community rules",
+                 "guidance",
+                 "Neo23x0 signature-base (YARA), SigmaHQ (Sigma), ET Open "
+                 "(Suricata) -- check each license before redistributing; "
+                 "point --yara-rules at a local checkout"))
+    rows.append(("VirusTotal hash lookup",
+                 "configured" if config.vt_api_key else "not configured",
+                 "set vt_api_key in config.json (free tier works); "
+                 "only the SHA-256 is sent" if not config.vt_api_key
+                 else "only the SHA-256 is sent"))
+    rows.append(("MalwareBazaar hash lookup",
+                 "configured" if config.mb_auth_key else "available (no key)",
+                 "optional mb_auth_key raises the rate limit; --mb-lookup"))
+    try:
+        vbox = resolve_vbox(config, dry_run=False)
+        rows.append(("VirtualBox (VBoxManage)", "available", vbox))
+    except LabError:
+        rows.append(("VirtualBox (VBoxManage)", "missing",
+                     "install VirtualBox 7.x from virtualbox.org, then "
+                     "run `lab.py setup`"))
+    rows.append(("CAPEv2 host",
+                 "configured" if config.cape_base_url else "not configured",
+                 "optional dedicated analysis host; set cape_base_url"))
+    cache_path = ROOT / "reports" / ".hash-cache.json"
+    entries = 0
+    if cache_path.is_file():
+        try:
+            entries = len(json.loads(cache_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            entries = 0
+    vol = shutil.which("vol") or shutil.which("volatility3") \
+        or shutil.which("volatility")
+    rows.append(("Volatility (memory forensics)",
+                 "available" if vol else "missing",
+                 vol or "optional: pip install volatility3, then "
+                        "vol -f <dump> windows.pslist; built-in "
+                        "`lab.py memscan <dump>` works without it"))
+    rows.append(("Hash reputation cache", "available",
+                 f"{entries} cached hash(es) in reports/.hash-cache.json "
+                 "(30-day TTL; --no-cache bypasses)"))
+    print(c_bold("Scanners and tools"))
+    for name, status, detail in rows:
+        paint = c_ok if status in {"available", "configured"} else c_warn
+        print(f"  {paint(status.ljust(18))} {name}: {detail}")
+    return 0
+
+
+GUIDE_TEXT = """WickedVmSandbox -- quick start
+=============================
+
+Two modes, never mix them:
+  SANDBOX mode (lab VMs, prefix SL-) = disposable VMs for testing
+    suspicious apps/loaders. Tripwire/panic/gc apply here.
+  PC mode (prefix PC-) = your everyday computer VM. Persistent,
+    tripwire NEVER applies. Never test samples in PC mode.
+
+First time (once):
+  1. Install VirtualBox 7.x and Python 3.10+.
+  2. python lab.py setup          (creates config.json)
+  3. python lab.py doctor         (checks VirtualBox is found)
+  4. Make a base VM, install the OS, snapshot it as "clean".
+     Full steps: docs/USER_GUIDE.md
+
+Check a suspicious file (never executed):
+  python lab.py check C:\\Downloads\\sketchy.exe
+  -> verdict + report bundle under reports\
+
+Test it inside a disposable VM:
+  python lab.py run C:\\Downloads\\sketchy.exe --os win11
+  -> you run it from the guest DVD drive; Enter ends the session;
+     verdict bundle with network findings is written for you.
+
+If something looks wrong mid-run:
+  python lab.py tripwire SL-<vm> --level 2   (disconnect + pause)
+  python lab.py tripwire SL-<vm> --level 3 --yes  (destroy the lab VM)
+  python lab.py panic                        (power off ALL lab VMs)
+
+Your everyday PC VM:
+  python lab.py pc create --name daily --os win11
+  python lab.py pc start PC-daily
+  python lab.py pc snapshot PC-daily         (before risky installs)
+  python lab.py pc stop PC-daily
+
+Protection check:
+  python lab.py layers SL-<vm>    (grade every isolation layer)
+  python lab.py tools             (which scanners are ready)
+
+Full beginner guide with screenshots-in-words, Windows + Linux
+commands, and a troubleshooting table: docs/USER_GUIDE.md
+Protection layers explained: docs/PROTECTION_LAYERS.md
+"""
+
+
+def cmd_guide() -> int:
+    print(GUIDE_TEXT)
+    return 0
+
+
+def cmd_pc(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
+    action = args.pc_action
+    if action == "create":
+        lab.pc_create(args)
+        return 0
+    name = args.name
+    if not name.startswith(config.pc_vm_prefix) \
+            and not name.startswith(config.vm_prefix):
+        name = config.pc_vm_prefix + name
+    if action == "start":
+        lab.pc_start(name, gui=not args.headless)
+    elif action == "stop":
+        lab.pc_stop(name, hard=args.hard)
+    elif action == "panic-stop":
+        lab.pc_panic_stop(name)
+    elif action == "snapshot":
+        lab.pc_snapshot(name, args.label)
+    elif action == "restore":
+        lab.pc_restore(name, args.label)
+    elif action == "status":
+        lab.pc_status(name)
+    elif action == "layers":
+        lab.pc_status(name)  # status includes the host-exposure summary
+    return 0
+
+
+
+def cmd_check_batch(config: LabConfig, files: list[Path],
+                    folder: Path | None, args: argparse.Namespace) -> int:
+    """Batch check: many files / a folder, summary table at the end.
+    Nothing is executed; each file gets its own report bundle."""
+    targets = list(files)
+    if folder is not None:
+        if not folder.is_dir():
+            raise LabError(f"No such folder: {folder}. Next: check the path.")
+        targets.extend(sorted(p for p in folder.iterdir() if p.is_file()))
+    if not targets:
+        raise LabError("No files to check. Next: pass files or --folder DIR.")
+    if len(targets) > 200:
+        raise LabError(f"Batch capped at 200 files (got {len(targets)}). "
+                       "Next: split the folder.")
+    rows = []
+    worst = 0
+    for target in targets:
+        try:
+            code = cmd_check(config, target, None,
+                             use_clamav=not args.no_clamav,
+                             use_vt=not args.no_vt_lookup,
+                             use_mb=args.mb_lookup,
+                             yara_rules=args.yara_rules,
+                             dry_run=args.dry_run,
+                             use_cache=not args.no_cache,
+                             carve_payloads=getattr(args, "carve", False))
+            rows.append((target.name, "malicious" if code == 2 else "checked"))
+            worst = max(worst, code)
+        except LabError as exc:
+            rows.append((target.name, f"error: {exc}"))
+    print(c_bold("\nBatch summary"))
+    for name, result in rows:
+        print(f"  {name}: {result}")
+    print("Full verdicts are in each report bundle under reports/; "
+          "`lab.py history` lists them.")
+    return worst
+
+
+def cmd_history(verdict_filter: str | None, limit: int) -> int:
+    """Search past report bundles under reports/."""
+    if limit < 1:
+        raise LabError("--limit must be >= 1")
+    reports_dir = ROOT / "reports"
+    rows = []
+    if reports_dir.is_dir():
+        for path in sorted(reports_dir.glob("*/report.json"),
+                           key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                report = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            verdict_value = report.get("verdict")
+            if verdict_filter and verdict_value != verdict_filter:
+                continue
+            file_info = report.get("file") or {}
+            rows.append((report.get("generated_at_utc"), verdict_value,
+                         report.get("score"), file_info.get("name"),
+                         str(path.parent)))
+            if len(rows) >= limit:
+                break
+    if not rows:
+        print("No past reports found under reports/. Next: run "
+              "`lab.py check <file>` to create one.")
+        return 0
+    for when, verdict_value, score, name, bundle in rows:
+        print(f"{when}  {str(verdict_value).upper():<12} score={score}  "
+              f"{name}  ({bundle})")
+    return 0
+
+
+def cmd_memscan(file_path: Path, dry_run: bool = False) -> int:
+    """String/IOC scan of a memory dump (from `lab.py memdump`).
+    Volatility gives far deeper analysis; this is the no-install pass."""
+    if dry_run:
+        print(f"DRY RUN: would scan strings/IOCs in {file_path}; "
+              "nothing was read.")
+        return 0
+    if not file_path.is_file():
+        raise LabError(f"No such file: {file_path}. Next: create one with "
+                       "`lab.py memdump <vm>` while the VM runs.")
+    data = file_path.read_bytes()[:64 * 1024 * 1024]
+    result = detection.analyze_sample(data, file_path.name)
+    print(c_bold(f"Memory-dump scan: {file_path.name} "
+                 f"({len(data)} bytes scanned)"))
+    for finding in result["findings"][:40]:
+        print(f"  [{finding['severity']}] {finding['title']}: "
+              f"{finding['detail']} [{finding['evidence']}]")
+    indicators = result["indicators"]
+    for url in indicators["urls"][:20]:
+        print(f"  URL: {detection.defang(url)}")
+    for ip in indicators["ips"][:20]:
+        print(f"  IP: {detection.defang(ip)}")
+    vol = shutil.which("vol") or shutil.which("volatility3") \
+        or shutil.which("volatility")
+    if vol:
+        print(f"Volatility found ({vol}). Deeper: "
+              f"{vol} -f {file_path} windows.pslist / windows.netscan / "
+              "windows.malfind")
+    else:
+        print("Volatility not installed (optional, deeper analysis): "
+              "pip install volatility3, then "
+              f"vol -f {file_path} windows.pslist")
+    return 0
+
+
+def cmd_sinkhole(args: argparse.Namespace) -> int:
+    """Mini fake-internet sinkhole (DNS + HTTP logging responders).
+    Localhost by default; never expose on a public interface."""
+    if args.dry_run:
+        print(f"DRY RUN: would run sinkhole DNS :{args.dns_port} + HTTP "
+              f":{args.http_port} on {args.bind} for {args.duration}s; "
+              "nothing was started.")
+        return 0
+    log_path = args.log or (ROOT / "captures" /
+                            f"sinkhole-{datetime.now().strftime('%Y%m%d-%H%M%S')}.jsonl")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    print(c_bold(f"Sinkhole on {args.bind} DNS:{args.dns_port} "
+                 f"HTTP:{args.http_port} for {args.duration}s"))
+    print("Point the simulated-internet VM's DNS at this host (host-only "
+          "adapter). Ctrl+C stops. Log: " + str(log_path))
+    try:
+        events = sinkhole_module.run_sinkhole(
+            bind=args.bind, dns_port=args.dns_port,
+            http_port=args.http_port, duration_s=args.duration,
+            log_path=log_path, allow_nonlocal=args.allow_nonlocal)
+    except ValueError as exc:
+        raise LabError(str(exc)) from exc
+    print(f"Sinkhole stopped. {len(events)} event(s) logged to {log_path}")
+    for event in events[:30]:
+        print(f"  {event}")
+    audit_log().log("sinkhole", events=len(events), log=str(log_path))
+    return 0
+
+
+def cmd_panel(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
+    """Localhost-only web control panel (127.0.0.1, enforced)."""
+    if args.dry_run:
+        print(f"DRY RUN: would serve the control panel on "
+              f"127.0.0.1:{args.port}; nothing was started.")
+        return 0
+
+    def _status():
+        return {"version": __version__, "vm_prefix": config.vm_prefix,
+                "pc_prefix": config.pc_vm_prefix,
+                "default_network": config.default_network}
+
+    def _reports():
+        rows = []
+        reports_dir = ROOT / "reports"
+        if reports_dir.is_dir():
+            for path in sorted(reports_dir.glob("*/report.json"),
+                               key=lambda p: p.stat().st_mtime,
+                               reverse=True)[:50]:
+                try:
+                    report = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                rows.append({"verdict": report.get("verdict"),
+                             "score": report.get("score"),
+                             "file": (report.get("file") or {}).get("name"),
+                             "bundle": str(path.parent),
+                             "generated_at_utc":
+                                 report.get("generated_at_utc")})
+        return rows
+
+    def _check(path):
+        target = Path(str(path))
+        if not target.is_file():
+            raise ValueError(f"No such file: {path}")
+        triage_result, scanners, digest = _analyze_file(
+            config, target, use_clamav=True, use_vt=True, use_mb=False)
+        report = verdict.build_verdict(
+            file_identity={"name": target.name,
+                           "size": target.stat().st_size, "sha256": digest},
+            triage=triage_result, scanners=scanners)
+        bundle = ROOT / "reports" / f"panel-{digest[:12]}"
+        verdict.write_report_bundle(report, bundle)
+        _write_ioc_exports(report, bundle)
+        return {"verdict": report["verdict"], "score": report["score"],
+                "reasons": report["reasons"], "bundle": str(bundle)}
+
+    callbacks = {
+        "status": _status,
+        "reports": _reports,
+        "layers": lambda vm: lab.layers_report(
+            vm if vm.startswith(config.vm_prefix)
+            else config.vm_prefix + vm),
+        "check": _check,
+        "tripwire": lambda vm, level: lab.tripwire(
+            vm if vm.startswith(config.vm_prefix)
+            else config.vm_prefix + vm, int(level),
+            "web panel tripwire"),
+        "tools": lambda: {"version": __version__},
+    }
+    print(c_bold(f"Control panel: http://127.0.0.1:{args.port} "
+                 "(localhost only, Ctrl+C stops)"))
+    web_panel.serve("127.0.0.1", args.port, callbacks)
+    return 0
+
+
+# ----------------------------------------------------------------------
+# Tuning presets + host sizing
+# ----------------------------------------------------------------------
+
+TUNE_PROFILES = {
+    "performance": {
+        "description": "Max guest speed: Hyper-V paravirt (Windows), "
+                       "nested paging, large pages, 3D on.",
+        "modifyvm": ["--paravirtprovider", "hyperv", "--nestedpaging", "on",
+                     "--largepages", "on", "--vtxvpid", "on",
+                     "--accelerate-3d", "on", "--vram", "256",
+                     "--graphicscontroller", "vboxsvga"],
+    },
+    "balanced": {
+        "description": "Good speed, low risk: default paravirt, nested "
+                       "paging, 128MB VRAM, 3D off.",
+        "modifyvm": ["--paravirtprovider", "default", "--nestedpaging", "on",
+                     "--vram", "128", "--graphicscontroller", "vboxsvga",
+                     "--accelerate-3d", "off", "--audio-in", "off",
+                     "--vrde", "off"],
+    },
+    "stealth-lab": {
+        "description": "Lab analysis: paravirt none (no hypervisor CPUID "
+                       "leaf), modest VRAM, 3D off. Slower, less visible.",
+        "modifyvm": ["--paravirtprovider", "none", "--nestedpaging", "on",
+                     "--vram", "64", "--graphicscontroller", "vboxsvga",
+                     "--accelerate-3d", "off", "--audio-enabled", "off",
+                     "--audio-in", "off", "--vrde", "off",
+                     "--usb-ohci", "off", "--usb-ehci", "off",
+                     "--usb-xhci", "off", "--clipboard-mode", "disabled",
+                     "--drag-and-drop", "disabled"],
+    },
+    "pc": {
+        "description": "Daily-driver PC: Hyper-V paravirt for Windows "
+                       "performance, 3D on, 256MB VRAM, HD audio, xHCI.",
+        "modifyvm": ["--paravirtprovider", "hyperv", "--nestedpaging", "on",
+                     "--largepages", "on", "--accelerate-3d", "on",
+                     "--vram", "256", "--graphicscontroller", "vboxsvga",
+                     "--audio-enabled", "on", "--usb-xhci", "on"],
+    },
+}
+
+
+def host_sizing() -> dict:
+    """Detect host RAM/CPU/disk with stdlib only and recommend guest
+    sizing that leaves the host >=4GB and <=half the CPUs."""
+    cpus = os.cpu_count() or 2
+    total_ram_mb = None
+    try:
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+            total_ram_mb = (os.sysconf("SC_PHYS_PAGES")
+                            * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024))
+    except (OSError, ValueError):
+        pass
+    if total_ram_mb is None and os.name == "nt":
+        try:
+            import ctypes
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            status = _MemStatus()
+            status.dwLength = ctypes.sizeof(_MemStatus)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+            total_ram_mb = status.ullTotalPhys / (1024 * 1024)
+        except Exception:
+            total_ram_mb = None
+    try:
+        free_disk_mb = shutil.disk_usage(ROOT).free / (1024 * 1024)
+    except OSError:
+        free_disk_mb = None
+    recommended_cpus = max(1, cpus // 2)
+    recommended_ram = None
+    if total_ram_mb:
+        recommended_ram = int(max(2048, min(16384, total_ram_mb - 4096)))
+    return {"host_cpus": cpus, "host_ram_mb": total_ram_mb,
+            "free_disk_mb": free_disk_mb,
+            "recommended_guest_cpus": recommended_cpus,
+            "recommended_guest_ram_mb": recommended_ram}
+
+
+def cmd_tune(lab: "Lab", name: str, profile: str,
+             dry_run: bool = False) -> int:
+    """Apply a documented tuning preset. Never touches shared
+    folders/clipboard/network on lab VMs."""
+    if name.startswith(lab.config.pc_vm_prefix):
+        lab.require_pc_vm(name)
+        is_pc = True
+    else:
+        if not name.startswith(lab.config.vm_prefix):
+            name = lab.config.vm_prefix + name
+        lab.require_lab_vm(name)
+        is_pc = False
+    preset = TUNE_PROFILES[profile]
+    sizing = host_sizing()
+    print(c_bold(f"Tuning {name} with profile {profile!r}"))
+    print(f"  {preset['description']}")
+    print(f"  Host: {sizing['host_cpus']} CPUs, "
+          f"{int(sizing['host_ram_mb']) if sizing['host_ram_mb'] else '?'} MB RAM, "
+          f"{int(sizing['free_disk_mb']) if sizing['free_disk_mb'] else '?'} MB free disk")
+    print(f"  Recommended guest sizing: <= {sizing['recommended_guest_cpus']} CPUs, "
+          f"<= {sizing['recommended_guest_ram_mb']} MB RAM "
+          "(leaves host >=4GB; overcommitting makes both slow)")
+    if profile == "performance" or profile == "pc":
+        print(c_warn("  3D acceleration can glitch on some host GPUs; "
+                     "if the guest display corrupts, re-tune balanced."))
+    if not is_pc and profile in {"performance", "pc"}:
+        print(c_warn("  NOTE: Hyper-V paravirt exposes a hypervisor "
+                     "interface samples can detect. For malware "
+                     "analysis prefer --profile stealth-lab."))
+    if not dry_run:
+        info = parse_machine_info(
+            lab.vbox.run("showvminfo", name, "--machinereadable"))
+        if info.get("VMState") not in {"poweroff", "saved", "aborted"}:
+            raise LabError(f"Stop {name} first, then tune. Next: "
+                           f"`lab.py stop {name}` (lab) or "
+                           f"`lab.py pc stop {name}` (PC).")
+        snapshots = [k for k in info if k.startswith("SnapshotName")]
+        if len(snapshots) > 5:
+            print(c_warn(f"  {len(snapshots)} snapshots: long chains slow "
+                         "the VM and eat disk. Delete old ones or clone "
+                         "fresh to compact."))
+    lab.vbox.run("modifyvm", name, *preset["modifyvm"])
+    # Windows 11 guest essentials, harmless for other guests.
+    lab.vbox.run("modifyvm", name, "--firmware", "efi", "--ioapic", "on",
+                 "--pae", "on", "--nested-hw-virt", "off")
+    lab._log("tune", name=name, profile=profile)
+    if dry_run:
+        print("DRY RUN: nothing was changed.")
+    else:
+        print(c_ok(f"Tuned {name} ({profile}). Shared folders/clipboard/"
+                   "network were NOT changed."))
+    return 0
+
 
 
 def cmd_canary(config: LabConfig, dry_run: bool = False) -> int:
@@ -2080,6 +3506,33 @@ def _status_row(label: str, value: str, width: int = 20) -> str:
     return f"  {c_dim((label + ':').ljust(width))} {value}"
 
 
+def trust_label(name: str, config: LabConfig) -> tuple[str, str]:
+    """Qubes-style compartment label for a VM name.
+
+    red/untrusted = disposable lab clone (samples live here),
+    green/trusted = normal-PC daily driver, yellow/template = base
+    image that must stay clean and never browse or run samples.
+    """
+    if name.startswith(config.pc_vm_prefix):
+        return ("green", "trusted PC")
+    if name.startswith(config.vm_prefix):
+        return ("red", "untrusted lab")
+    bases = {config.base_vm}
+    for image in (config.base_images or {}).values():
+        if isinstance(image, dict) and isinstance(image.get("vm"), str):
+            bases.add(image["vm"])
+    lowered = name.lower()
+    if name in bases or "base" in lowered or "template" in lowered:
+        return ("yellow", "template")
+    return ("gray", "unknown")
+
+
+TRUST_LEGEND = ("Trust: RED untrusted lab (samples) | "
+                "YELLOW template/base (keep clean, never browse) | "
+                "GREEN trusted PC (everyday, never samples) | "
+                "host = dom0-like (never run samples here)")
+
+
 def cmd_status(config: LabConfig) -> int:
     """One-screen dashboard -- what's configured, what's connected, what's
     been happening -- so you don't have to remember which command shows what."""
@@ -2132,6 +3585,10 @@ def cmd_status(config: LabConfig) -> int:
     # reported, not counted and not fatal.
     entries, problems = Lab(config, VBox("VBoxManage", dry_run=True)).manifest_scan()
     print(_status_row("Lab VMs created", str(len(entries))))
+    print(c_dim(TRUST_LEGEND))
+    for entry in entries:
+        color, label = trust_label(entry["name"], config)
+        print(f"  [{color.upper()}] {entry['name']} -- {label}")
     if problems:
         print(_status_row("Malformed manifests",
                           c_warn(f"{len(problems)} skipped: "
@@ -2255,6 +3712,8 @@ def gather_dashboard_data(config: LabConfig, probe_live_state: bool = True) -> d
                 "name": name,
                 "state": live_states.get(name, "unknown"),
                 "isolation_concerns": isolation_lookup.get(name, []),
+                "trust": trust_label(name, config)[0],
+                "trust_label": trust_label(name, config)[1],
             })
 
     return {
@@ -2318,6 +3777,19 @@ def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
             ("check", "Malicious-findings verdict report, no VM (never executes it)", ["file_path"]),
             ("run", "Test it in a clean VM + capture + verdict report bundle", ["file_path"]),
             ("pcap-summary", "Summarize a packet capture (DNS/HTTP/TLS/flows)", ["pcap_path"]),
+            ("layers", "Grade every protection layer for a lab VM", ["name"]),
+            ("tripwire", "Contain a lab VM now (disconnect + pause)", ["name"]),
+            ("tools", "Which scanners/tools are ready", []),
+            ("guide", "Quick-start guide (full guide: docs/USER_GUIDE.md)", []),
+            ("history", "Search past verdict reports", []),
+            ("tune", "Apply a VM tuning preset (balanced)", ["name"]),
+            ("panel", "Localhost web control panel", []),
+            ("sinkhole", "Mini fake-internet sinkhole (5 min)", []),
+        ]),
+        ("Normal PC mode (everyday computer, NOT for samples)", [
+            ("pc", "PC VM commands: pc create/start/stop/snapshot/status "
+                   "(type the action at the prompt, e.g. 'status PC-daily')",
+             ["pc_action_and_name"]),
         ]),
         ("Review", [
             ("status", "One-screen dashboard of this lab's state", []),
@@ -2380,6 +3852,7 @@ def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
             print_banner()
             first_time_through = False
         print(f"\n{c_dim('dry-run:')} {mode_label}")
+        print(c_dim(TRUST_LEGEND))
         for category, items in categories:
             print(f"\n{c_label(category)}")
             for cmd_name, desc, _ in items:
@@ -2421,10 +3894,18 @@ def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
                     break
 
         argv = (["--dry-run"] if dry_run_mode else []) + [selected]
+        menu_pc = selected == "pc"
         try:
             for arg_name in positional:
                 value = input(f"  {arg_name}: ").strip()
-                argv.append(value)
+                if menu_pc:
+                    argv.extend(value.split())
+                else:
+                    argv.append(value)
+            if selected == "tripwire":
+                argv += ["--level", "2", "--reason", "menu tripwire"]
+            if selected == "tune":
+                argv += ["--profile", "balanced"]
             if selected == "destroy":
                 # Destroy is permanent: the menu must confirm explicitly
                 # and only then dispatch with --yes. Anything other than
@@ -2687,6 +4168,13 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
               "no hypervisor checks executed and nothing was changed.")
         return 0
     print(vbox.run("--version").strip())
+    print("Keep VirtualBox current: hypervisor escapes are patched in "
+          "point releases -- check virtualbox.org downloads monthly "
+          "(doctor cannot check online for you).")
+    print("Side-channel paranoia option: --l1d-flush-on-vm-entry on "
+          "(modifyvm) flushes L1D on VM entry; small perf cost. "
+          "Host hyperthreading widens side channels; disabling SMT in "
+          "BIOS is the strong option, at real perf cost -- your call.")
     lab = Lab(config, vbox)
     names = lab.vm_names()
     print(f"Registered VMs: {len(names)}")
@@ -2699,6 +4187,35 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
               f"Isolation posture: all {len(isolation)} VM(s) clean")
     print(f"VirusTotal lookups: {'configured' if config.vt_api_key else 'not configured (optional -- `lab.py setup` or see docs/QUICKSTART.md)'}")
     print(f"MalwareBazaar lookups: {'auth-key configured' if config.mb_auth_key else 'enabled (no key required; set mb_auth_key for higher rate limits)'}")
+    # Host sizing + virtualization coexistence hints.
+    sizing = host_sizing()
+    print(f"Host: {sizing['host_cpus']} CPUs, "
+          f"{int(sizing['host_ram_mb']) if sizing['host_ram_mb'] else '?'} MB RAM; "
+          f"recommended guest <= {sizing['recommended_guest_cpus']} CPUs / "
+          f"{sizing['recommended_guest_ram_mb']} MB (lab.py tune applies presets)")
+    if os.name == "nt":
+        print("Windows note: if VMs feel slow or show a green turtle icon, "
+              "Hyper-V/WSL2/Memory Integrity (Core Isolation) is likely "
+              "sharing VT-x/AMD-V with VirtualBox. It still works, just "
+              "slower; disabling Memory Integrity restores full speed "
+              "but reduces host security -- your call, documented in "
+              "docs/BEST_VM.md.")
+        print("Check VT-x/AMD-V is enabled in BIOS/UEFI if VirtualBox "
+              "refuses 64-bit guests.")
+    else:
+        kvm = Path("/dev/kvm").exists()
+        print(f"/dev/kvm present: {kvm} "
+              "(VT-x/AMD-V hint; VirtualBox needs it too)")
+    # Extension Pack: PUEL-licensed, not open source; core works without.
+    try:
+        extpacks = vbox.run("list", "extpacks", check=False)
+        has_ext = "Extension Packs:" in extpacks and "0" not in \
+            extpacks.split("Extension Packs:")[-1].strip().splitlines()[0:1]
+        print(f"Extension Pack: {'installed' if has_ext else 'not installed'} "
+              "(PUEL license, not open source; needed for USB 3.0 xHCI "
+              "passthrough + VRDE encryption; core lab works without it)")
+    except LabError:
+        print("Extension Pack: could not query (core lab works without it)")
     clamav_path = clamav_scan.resolve_clamscan()
     print(f"ClamAV: {'installed at ' + clamav_path if clamav_path else 'not installed (optional -- `apt install clamav` / `brew install clamav`)'}")
     if os.name == "nt":
@@ -2937,6 +4454,19 @@ def build_parser() -> argparse.ArgumentParser:
                                  "-- a crash/hang tripwire, NOT a malware or exfiltration detector")
     watch_cmd.add_argument("--max-checks", type=int, default=None,
                             help="stop after this many polls instead of running until Ctrl+C")
+    watch_cmd.add_argument("--tripwire-on", default=None,
+                            choices=["stuck", "state-change", "egress", "dga",
+                                     "network-threshold", "any"],
+                            help="arm the tripwire: contain/destroy the lab VM "
+                                 "when this condition fires")
+    watch_cmd.add_argument("--tripwire-level", type=int, default=2,
+                            choices=[2, 3],
+                            help="2 = disconnect NICs + pause; 3 = self-destruct "
+                                 "(destroy the disposable lab VM, evidence kept)")
+    watch_cmd.add_argument("--capture-file", type=Path, default=None,
+                            help="pcap to poll for egress/DGA/network tripwires")
+    watch_cmd.add_argument("--network-profile", default=None,
+                            help="profile the VM should be on (for egress checks)")
 
     for name in ("start", "stop", "restore", "snapshot", "destroy", "report"):
         command = sub.add_parser(name, parents=[common])
@@ -3050,11 +4580,21 @@ def build_parser() -> argparse.ArgumentParser:
                             help="also check the SHA-256 against abuse.ch MalwareBazaar (hash only, never the file)")
         parser.add_argument("--yara-rules", type=Path, default=None,
                             help="directory of YARA rules for static triage")
+        parser.add_argument("--no-cache", action="store_true",
+                            help="bypass the SHA-256 scanner-result cache "
+                                 "(reports/.hash-cache.json) and re-scan")
 
     check_cmd = sub.add_parser(
         "check", parents=[common],
         help="malicious-findings verdict report for a file (triage + scanners, no VM, never executes it)")
-    check_cmd.add_argument("file_path", type=Path)
+    check_cmd.add_argument("file_path", type=Path, nargs="*",
+                           help="one file, several files (batch), or use --folder")
+    check_cmd.add_argument("--folder", type=Path, default=None,
+                           help="batch-check every file in this folder")
+    check_cmd.add_argument("--carve", action="store_true",
+                           help="carve embedded/decoded payloads to "
+                                "quarantine staging and re-check them "
+                                "(never executed)")
     check_cmd.add_argument("--out", type=Path, default=None,
                            help="report bundle directory (default: reports/check-<hash>-<timestamp>/)")
     _add_scanner_flags(check_cmd)
@@ -3093,9 +4633,157 @@ def build_parser() -> argparse.ArgumentParser:
                          help="stop and keep the VM as-is afterwards (default: restore clean snapshot if present)")
     run_cmd.add_argument("--destroy", action="store_true",
                          help="destroy the VM afterwards instead of keeping it")
+    run_cmd.add_argument("--screenshot-interval", type=int, default=30,
+                         help="seconds between guest screenshots into the "
+                              "bundle (0 = off; default 30)")
+    run_cmd.add_argument("--guest-os", choices=["windows", "linux"],
+                         default=None,
+                         help="guest OS family for instructions/monitor "
+                              "(default: guessed from --os)")
     run_cmd.add_argument("--out", type=Path, default=None,
                          help="evidence bundle directory (default: reports/run-<timestamp>-<hash>/)")
     _add_scanner_flags(run_cmd)
+
+    layers_cmd = sub.add_parser(
+        "layers", parents=[common],
+        help="grade every protection layer for a lab VM (or host/config only); "
+             "exit 2 on any FAIL")
+    layers_cmd.add_argument("name", nargs="?", default=None,
+                            help="lab VM name (omit for host/config layers only; "
+                                 "a PC- name shows PC host-exposure instead)")
+    layers_cmd.add_argument("--network", default=None,
+                             choices=sorted(set(network_profiles.PROFILES)
+                                            | set(network_profiles.LEGACY_ALIASES)),
+                             help="network profile the VM is supposed to be on")
+    layers_cmd.add_argument("--json", action="store_true",
+                             help="print the full layers report as JSON")
+
+    tripwire_cmd = sub.add_parser(
+        "tripwire", parents=[common],
+        help="tripwire containment for a disposable lab VM: L2 disconnect+pause, "
+             "L3 self-destruct (destroy VM, evidence preserved); never PC VMs")
+    tripwire_cmd.add_argument("name")
+    tripwire_cmd.add_argument("--level", type=int, default=2, choices=[1, 2, 3],
+                               help="1 warn, 2 contain (default), 3 self-destruct")
+    tripwire_cmd.add_argument("--yes", action="store_true",
+                               help="required for --level 3 (destroys the VM)")
+    tripwire_cmd.add_argument("--reason", default="",
+                               help="why the tripwire fired (audit-logged)")
+
+    sub.add_parser("tools", parents=[common],
+                   help="which scanners/tools are available, configured, or missing")
+    sub.add_parser("guide", parents=[common],
+                   help="print the quick-start guide (full guide: docs/USER_GUIDE.md)")
+
+    pc_cmd = sub.add_parser(
+        "pc", parents=[common],
+        help="normal-PC mode: your persistent everyday computer VM "
+             "(never for testing samples; tripwire never applies)")
+    pc_sub = pc_cmd.add_subparsers(dest="pc_action", required=True)
+    pc_create = pc_sub.add_parser(
+        "create", parents=[common],
+        help="create a persistent PC VM (full clone, NAT, clipboard/"
+             "drag-drop/shared folders OFF unless you opt in)")
+    pc_create.add_argument("--name", default="daily",
+                           help="VM name (PC- prefix added; default PC-daily)")
+    pc_create.add_argument("--os", default=None,
+                           help="named base image from config base_images")
+    pc_create.add_argument("--base-vm", default=None)
+    pc_create.add_argument("--snapshot", default=None)
+    pc_create.add_argument("--cpus", type=int, default=None,
+                           help="default 4")
+    pc_create.add_argument("--memory-mb", type=int, default=None,
+                           help="default 8192")
+    pc_create.add_argument("--network", default="nat",
+                           choices=["nat", "bridged", "none"],
+                           help="nat (default, guest cannot be reached from "
+                                "host/LAN), bridged (VM joins your real LAN "
+                                "-- explicit opt-in, riskier), none")
+    pc_create.add_argument("--bridge-adapter", default=None,
+                           help="host adapter name for bridged mode")
+    pc_create.add_argument("--clipboard", action="store_true",
+                           help="OPT-IN: bidirectional clipboard with host "
+                                "(guest software can read what you copy)")
+    pc_create.add_argument("--drag-drop", action="store_true",
+                           help="OPT-IN: drag-and-drop files with host")
+    pc_create.add_argument("--shared-folder", default=None, metavar="PATH",
+                           help="OPT-IN: share this host folder as "
+                                "'exchange' (default suggestion: a dedicated "
+                                "exchange folder, not your whole home)")
+    pc_create.add_argument("--shared-readonly", action="store_true",
+                           help="make the shared folder read-only in the guest")
+    pc_create.add_argument("--usb", action="store_true",
+                           help="OPT-IN: USB controllers (attach devices "
+                                "per-device from the VirtualBox GUI)")
+    pc_create.add_argument("--no-audio", action="store_true",
+                           help="disable audio (on by default in PC mode)")
+    pc_create.add_argument("--accel-3d", action="store_true",
+                           help="enable 3D acceleration")
+    pc_create.add_argument("--no-auto-snapshot", action="store_true",
+                           help="skip the auto-snapshot before first boot "
+                                "(not recommended)")
+    for action, help_text in (
+            ("start", "start the PC VM (GUI desktop)"),
+            ("stop", "shut the PC VM down cleanly (ACPI)"),
+            ("panic-stop", "emergency power-off ONLY (never destroys)"),
+            ("snapshot", "take a rollback snapshot (before risky installs)"),
+            ("restore", "roll back to a snapshot (VM must be stopped)"),
+            ("status", "state, resources, snapshots, host exposure"),
+            ("layers", "what's exposed to the host/LAN")):
+        pc_action = pc_sub.add_parser(action, parents=[common], help=help_text)
+        pc_action.add_argument("name", help="PC VM name (PC- prefix optional)")
+        if action == "start":
+            pc_action.add_argument("--headless", action="store_true")
+        if action == "stop":
+            pc_action.add_argument("--hard", action="store_true",
+                                   help="power off immediately instead of ACPI shutdown")
+        if action == "snapshot":
+            pc_action.add_argument("--label", default=None,
+                                   help="snapshot label (default: pre-install-<timestamp>)")
+        if action == "restore":
+            pc_action.add_argument("label", help="snapshot label to restore")
+
+    history_cmd = sub.add_parser(
+        "history", parents=[common],
+        help="search past verdict report bundles under reports/")
+    history_cmd.add_argument("--verdict", default=None,
+                             choices=["malicious", "suspicious",
+                                      "no_findings", "unknown"])
+    history_cmd.add_argument("--limit", type=int, default=20)
+
+    memscan_cmd = sub.add_parser(
+        "memscan", parents=[common],
+        help="string/IOC scan of a memory dump file (see also memdump)")
+    memscan_cmd.add_argument("file_path", type=Path)
+
+    sinkhole_cmd = sub.add_parser(
+        "sinkhole", parents=[common],
+        help="mini fake-internet sinkhole: DNS+HTTP logging responders "
+             "(localhost by default, never public)")
+    sinkhole_cmd.add_argument("--bind", default="127.0.0.1",
+                              help="bind address (default 127.0.0.1; use a "
+                                   "host-only adapter IP for VM access)")
+    sinkhole_cmd.add_argument("--dns-port", type=int, default=5353)
+    sinkhole_cmd.add_argument("--http-port", type=int, default=8080)
+    sinkhole_cmd.add_argument("--duration", type=int, default=300,
+                              help="seconds to run (default 300)")
+    sinkhole_cmd.add_argument("--log", type=Path, default=None)
+    sinkhole_cmd.add_argument("--allow-nonlocal", action="store_true",
+                              help="allow binding beyond loopback/private "
+                                   "(host-only adapter; NEVER a public IP)")
+
+    panel_cmd = sub.add_parser(
+        "panel", parents=[common],
+        help="localhost-only web control panel (127.0.0.1 enforced)")
+    panel_cmd.add_argument("--port", type=int, default=8765)
+
+    tune_cmd = sub.add_parser(
+        "tune", parents=[common],
+        help="apply a VM tuning preset (performance/balanced/stealth-lab/pc); "
+             "never changes shared folders/clipboard/network")
+    tune_cmd.add_argument("name")
+    tune_cmd.add_argument("--profile", default="balanced",
+                          choices=sorted(TUNE_PROFILES))
 
     audit_cmd = sub.add_parser("audit", parents=[common], help="show recent audit-log entries")
     audit_cmd.add_argument("--limit", type=int, default=20,
@@ -3192,12 +4880,17 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs,
                                     args.notify, dry_run=args.dry_run)
         if args.command == "check":
-            return cmd_check(config, args.file_path, args.out,
+            if args.folder is not None or len(args.file_path) != 1:
+                return cmd_check_batch(config, args.file_path,
+                                       args.folder, args)
+            return cmd_check(config, args.file_path[0], args.out,
                              use_clamav=not args.no_clamav,
                              use_vt=not args.no_vt_lookup,
                              use_mb=args.mb_lookup,
                              yara_rules=args.yara_rules,
-                             dry_run=args.dry_run)
+                             dry_run=args.dry_run,
+                             use_cache=not args.no_cache,
+                             carve_payloads=args.carve)
         if args.command == "pcap-summary":
             return cmd_pcap_summary(args.pcap_path, args.json,
                                     dry_run=args.dry_run)
@@ -3206,6 +4899,36 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("run got both --keep-vm and --destroy; pick one")
             vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
             return cmd_run(Lab(config, vbox), config, args)
+        if args.command == "guide":
+            return cmd_guide()
+        if args.command == "tools":
+            return cmd_tools(config)
+        if args.command == "layers":
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run) \
+                if args.name else VBox("VBoxManage", dry_run=True)
+            return cmd_layers(Lab(config, vbox), config, args.name,
+                              args.network, args.json,
+                              dry_run=args.dry_run)
+        if args.command == "tripwire":
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
+            return cmd_tripwire(Lab(config, vbox), args.name, args.level,
+                                args.yes, args.reason, dry_run=args.dry_run)
+        if args.command == "pc":
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
+            return cmd_pc(Lab(config, vbox), config, args)
+        if args.command == "history":
+            return cmd_history(args.verdict, args.limit)
+        if args.command == "memscan":
+            return cmd_memscan(args.file_path, dry_run=args.dry_run)
+        if args.command == "sinkhole":
+            return cmd_sinkhole(args)
+        if args.command == "panel":
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
+            return cmd_panel(Lab(config, vbox), config, args)
+        if args.command == "tune":
+            vbox = VBox(resolve_vbox(config, args.dry_run), args.dry_run)
+            return cmd_tune(Lab(config, vbox), args.name, args.profile,
+                            dry_run=args.dry_run)
         if args.command == "triage":
             return cmd_triage(config, args.file_path, args.yara_rules,
                                args.vt_lookup, args.mb_lookup, args.clamav,
@@ -3292,7 +5015,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "attach-iso":
             lab.attach_iso(args.name, args.iso_path)
         elif args.command == "watch":
-            return cmd_watch(lab, args.name, args.interval, args.auto_panic, args.max_checks)
+            return cmd_watch(lab, args.name, args.interval, args.auto_panic,
+                             args.max_checks, tripwire_on=args.tripwire_on,
+                             tripwire_level=args.tripwire_level,
+                             capture_file=args.capture_file,
+                             network_profile=args.network_profile)
         elif args.command == "capture-start":
             dest = args.dest or (ROOT / "captures" / f"{args.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.pcap")
             lab.capture_start(args.name, args.iface, dest)

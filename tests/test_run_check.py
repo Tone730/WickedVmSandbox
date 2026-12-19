@@ -36,7 +36,11 @@ class FakeVBox(VBox):
         if args[:2] == ("list", "vms"):
             return '"UbuntuBase" {11111111-1111-1111-1111-111111111111}\n'
         if args and args[0] == "showvminfo":
-            return 'VMState="poweroff"\n'
+            return ('VMState="poweroff"\n'
+                    'nic1="intnet"\nintnet1="sandbox-net"\n'
+                    'clipboard-mode="disabled"\n'
+                    'drag-and-drop="disabled"\nvrde="off"\n'
+                    'audio-enabled="off"\n')
         if args[:2] == ("snapshot",) or (len(args) > 2 and args[0] == "snapshot" and args[2] == "restore"):
             raise LabError("snapshot 'clean' not found")
         if len(args) > 2 and args[0] == "controlvm" and args[2].startswith("nictracefile"):
@@ -56,6 +60,7 @@ def run_args(sample, bundle, **over):
                 i_understand_the_risk=False, timeout=0, headless=True,
                 no_capture=False, no_harden=False, keep_vm=False,
                 destroy=False, out=bundle, no_clamav=True, no_vt_lookup=True,
+                no_cache=True, screenshot_interval=0, guest_os=None,
                 mb_lookup=False, yara_rules=None, dry_run=False)
     base.update(over)
     return argparse.Namespace(**base)
@@ -73,8 +78,9 @@ class RunCheckTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         # timeout=0 + non-tty stdin in tests would block on Enter via
         # thread only if tty; force the wait to a no-op.
-        wait = unittest.mock.patch.object(lab_module, "_wait_for_user",
-                                          lambda timeout: None)
+        wait = unittest.mock.patch.object(
+            lab_module, "_wait_with_tripwire",
+            lambda *a, **k: {"events": [], "executed_level": 0})
         wait.start()
         self.addCleanup(wait.stop)
 
