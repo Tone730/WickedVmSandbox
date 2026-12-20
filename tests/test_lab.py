@@ -200,7 +200,8 @@ class MemdumpDryRunTests(unittest.TestCase):
 
         lab = Lab(LabConfig(), RecordingVBox("VBoxManage", dry_run=True))
         lab.memdump("SL-demo", out=Path("/tmp/x.elf"))
-        self.assertIn(("debugvm", "SL-demo", "dumpvmcore", "--filename=/tmp/x.elf"), calls)
+        self.assertIn(("debugvm", "SL-demo", "dumpvmcore",
+                       f"--filename={Path('/tmp/x.elf')}"), calls)
 
 
 class PanicTests(unittest.TestCase):

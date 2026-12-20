@@ -515,7 +515,7 @@ class AuditSecurityTests(unittest.TestCase):
             circular["self"] = circular
             entry = log.log("test", path=Path("/tmp/x"), obj=object(),
                             circular=circular, tags={"b", "a"})
-            self.assertEqual(entry["path"], "/tmp/x")
+            self.assertEqual(entry["path"], str(Path("/tmp/x")))
             self.assertEqual(entry["circular"]["self"], "<cycle>")
             self.assertEqual(len(log.tail()), 1)
 
