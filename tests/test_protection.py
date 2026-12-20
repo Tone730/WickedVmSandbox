@@ -425,7 +425,9 @@ class SnapshotAndDiscTests(LayerTestCase):
             "fail")
 
     def test_uppercase_iso_suffix_passes(self):
-        upper = Path(self._tmp.name) / "SAMPLE.ISO"
+        # Distinct name: on case-insensitive filesystems (Windows)
+        # "SAMPLE.ISO" would be the read-only setUp file "sample.iso".
+        upper = Path(self._tmp.name) / "UPPER-CASE.ISO"
         upper.write_bytes(b"x")
         upper.chmod(0o444)
         status = self.status(self.evaluate(iso_path=str(upper)), "sample_disc")
