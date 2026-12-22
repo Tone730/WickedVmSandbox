@@ -79,12 +79,27 @@ class CompletionCoverageTests(unittest.TestCase):
 
 class CompletionScriptSyntaxTests(unittest.TestCase):
     def test_bash_completion_parses(self):
+        # On Windows CI the `bash` on PATH is unpredictable (Git Bash, the
+        # WSL stub at C:\Windows\System32\bash.exe, or missing entirely).
+        # The point of this test is "the bash completion script has valid
+        # bash syntax," which any one Linux runner confirming is enough --
+        # skip when we can't trust the local bash to even parse a trivial
+        # script.
+        import shutil
+        if shutil.which("bash") is None:
+            self.skipTest("bash not installed on this runner")
+        probe = subprocess.run(["bash", "-c", "true"], capture_output=True,
+                                text=True, timeout=10, check=False)
+        if probe.returncode != 0:
+            self.skipTest(f"bash on this runner can't run `true` (rc={probe.returncode}); "
+                           "likely the WSL stub on a Windows runner without WSL enabled")
         result = subprocess.run(
             ["bash", "-n", str(SCRIPTS / "sandbox-lab.bash-completion")],
             capture_output=True, text=True, timeout=10, check=False,
         )
         self.assertEqual(result.returncode, 0,
-                          f"bash -n failed: {result.stderr}")
+                          f"bash -n failed (rc={result.returncode}): "
+                          f"stderr={result.stderr!r} stdout={result.stdout!r}")
 
     def test_zsh_completion_parses_if_zsh_installed(self):
         import shutil
