@@ -4,6 +4,39 @@
 
 Combined polish pass across four tracks (merged in #7, #5, #6, #8).
 
+### Shared HTML design system + triage HTML + verdict surfacing
+
+Big UI pass. One design language across every HTML report sandbox-lab
+produces; a verdict score surfaced on the `triage` command itself; new
+`--html` and `--all-scanners` shortcuts.
+
+- `report_style.py` — shared CSS, inline SVG icons, pill/header/footer
+  helpers, and a `full_page()` wrapper that every report HTML page now
+  uses. Dark+light theme that follows the viewer's `prefers-color-scheme`
+  with a manual toggle persisted per-browser. One stylesheet now covers
+  the dashboard, the triage report, and the verdict bundle.
+- `triage_html.py` + `triage --html` — a self-contained themed HTML
+  report for `lab.py triage`: hero with file identity + a conic-gradient
+  score ring + verdict pill; file-identity panel with hashes; three
+  scanner cards (ClamAV / VirusTotal / MalwareBazaar) with vendor links;
+  YARA matches, PE sections + imports tables, URL/IP indicators.
+- `triage --all-scanners` — shortcut that turns on `--vt-lookup`,
+  `--mb-lookup`, and `--clamav` in one flag. Same shortcut added to
+  `check` (overrides `--no-clamav` / `--no-vt-lookup` and implies
+  `--mb-lookup`).
+- `triage --quiet` / `-q` — prints only the verdict summary and the
+  saved-report path, suppressing the full JSON dump. For scripts.
+- Triage CLI now leads with a colored verdict/score summary before the
+  JSON. Reuses `verdict.build_verdict` under the hood, so `triage` and
+  `check` agree on severity — one scoring engine, surfaced consistently.
+  A verdict-build failure degrades gracefully: the JSON still writes,
+  exit stays 0, just no top summary line.
+- `verdict.render_html` (what `check`/`run` write to a report bundle)
+  rewritten to use `report_style`. Same content, now with the shared
+  theme: conic-gradient score ring, color-coded verdict pill, scanner
+  status pills, themed findings/layers/scanners/network tables. All 19
+  existing verdict tests still pass unchanged.
+
 ### Visual polish & usability
 
 - `yara_rules/` — a bundled starter YARA ruleset (packer section names,
@@ -52,6 +85,9 @@ Combined polish pass across four tracks (merged in #7, #5, #6, #8).
 - Menu: `memscan` was listed as a subcommand but missing from the
   interactive `menu` -- added under "Network, capture & hardening"
   next to `memdump`.
+
+Test suite: **665 → 718 passing** across the combined polish passes
+(+53 asserts from the triage-HTML / design-system / wiring work above).
 
 ## 1.2.0 — 2026-12-19
 
