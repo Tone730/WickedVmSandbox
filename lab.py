@@ -51,7 +51,49 @@ import verdict
 import vt_lookup
 import web_panel
 
-ROOT = Path(__file__).resolve().parent
+def _resolve_root() -> Path:
+    """Where this lab keeps its runtime state (runs/, logs/, reports/,
+    config.json, etc).
+
+    In a normal source checkout, that's the directory lab.py lives in.
+    In a PyInstaller single-file build, __file__ points into a read-only
+    temp directory (sys._MEIPASS), so we can't write runtime state there;
+    a build that tried would silently lose everything when the temp dir
+    is cleaned up on exit. Pick a writable location instead:
+
+      1. `WICKEDVMSANDBOX_WORKDIR` env var (explicit override)
+      2. the directory next to the exe itself (so a standalone
+         `lab.exe` on the Desktop creates its runs/ / logs/ right there)
+      3. the cwd as a last resort
+
+    The build-time and runtime constants read from source files (bundled
+    docs, bundled YARA rules) are resolved separately via BUNDLE_ROOT.
+    """
+    if getattr(sys, "frozen", False):
+        env = os.environ.get("WICKEDVMSANDBOX_WORKDIR", "").strip()
+        if env:
+            return Path(env).expanduser().resolve()
+        # sys.executable is the path to lab.exe; its parent is writable.
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _resolve_bundle_root() -> Path:
+    """Where read-only bundled assets live.
+
+    In a source checkout, that's the same directory as ROOT. In a frozen
+    PyInstaller build, it's `sys._MEIPASS` -- the temp directory
+    PyInstaller extracts data files into at startup. Use this (not ROOT)
+    for anything that ships with the project and never changes: bundled
+    YARA rules, bundled docs, the config example.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", str(Path(__file__).resolve().parent)))
+    return Path(__file__).resolve().parent
+
+
+ROOT = _resolve_root()
+BUNDLE_ROOT = _resolve_bundle_root()
 __version__ = "1.2.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -4319,7 +4361,12 @@ def cmd_setup(vt_key: str | None, skip_prompt: bool,
         print("    Install VirtualBox: https://www.virtualbox.org/wiki/Downloads")
         print('    If it\'s installed somewhere not on PATH, set "vboxmanage": "<full path>" in config.json.')
 
-    example_path = ROOT / "config.example.json"
+    # The example config is a read-only bundled asset: look in BUNDLE_ROOT
+    # first (where PyInstaller puts it in a frozen build), then in ROOT as
+    # a dev-tree fallback.
+    example_path = BUNDLE_ROOT / "config.example.json"
+    if not example_path.exists():
+        example_path = ROOT / "config.example.json"
     if config_path.exists():
         print(c_ok(f"[ok] {config_path} already exists -- leaving it as-is."))
     elif example_path.exists():

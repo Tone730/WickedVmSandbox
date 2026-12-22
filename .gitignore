@@ -2,6 +2,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# PyInstaller build artifacts (scripts/build-exe.{sh,ps1} and release CI).
+build/
+dist/
+
 # Runtime state — not source. Each is created fresh by the tool itself.
 config.json
 config.json.bak

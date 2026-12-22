@@ -10,7 +10,13 @@ A small, dependency-free controller for disposable VirtualBox VMs, plus a resear
 
 > **Read [SECURITY.md](SECURITY.md) before running a sample.** The local controller is for ordinary application testing, not a guarantee that hostile software cannot escape. Known/high-risk malware belongs on separate physical analysis hardware.
 
-**New here? Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md)** (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.2.0 (`lab.py --version`), 55 subcommands.
+**Fastest path — download the standalone exe.** No Python install needed:
+head to the [Releases page](https://github.com/Tone730/WickedVmSandbox/releases)
+for `lab.exe` (Windows) / `lab-linux-x86_64` / `lab-macos-arm64`. Drop it in
+a folder, `lab.exe setup`, and you're running. Full install walkthrough in
+[INSTALL.md](INSTALL.md).
+
+**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.2.0 (`lab.py --version`), 55 subcommands.
 
 ## Test a file: `check` first, then `run`
 
