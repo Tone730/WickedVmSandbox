@@ -541,6 +541,23 @@ class SSHRunner:
         return result.stdout
 
 
+def resolve_yara_rules(explicit: Path | None) -> Path | None:
+    """Pick the YARA rules directory to use. If the caller passed one with
+    --yara-rules, honor it exactly as given; otherwise fall back to the
+    bundled `yara_rules/` folder beside lab.py if it exists (so a fresh
+    clone already scans with the starter ruleset without extra setup).
+    Returns None if neither is available -- triage then skips YARA
+    cleanly. Non-existent explicit paths are passed through unchanged so
+    the YARA runner surfaces the usual "No such rules directory" error
+    rather than silently falling back to the bundle."""
+    if explicit is not None:
+        return explicit
+    bundled = ROOT / "yara_rules"
+    if bundled.is_dir() and any(bundled.glob("*.yar")):
+        return bundled
+    return None
+
+
 def resolve_vbox(config: LabConfig, dry_run: bool) -> str:
     candidates = [config.vboxmanage, shutil.which("VBoxManage")]
     if os.name == "nt":
@@ -2259,7 +2276,7 @@ def cmd_check(config: LabConfig, file_path: Path, out_dir: Path | None,
         raise LabError(f"No such file: {file_path}")
     triage_result, scanners, digest = _analyze_file(
         config, file_path, use_clamav=use_clamav, use_vt=use_vt,
-        use_mb=use_mb, yara_rules=yara_rules, use_cache=use_cache)
+        use_mb=use_mb, yara_rules=resolve_yara_rules(yara_rules), use_cache=use_cache)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     bundle = out_dir or (ROOT / "reports" / f"check-{digest[:12]}-{stamp}")
     bundle.mkdir(parents=True, exist_ok=True)
@@ -2525,7 +2542,7 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
         triage_result, scanners, digest = _analyze_file(
             config, file_path, use_clamav=not args.no_clamav,
             use_vt=not args.no_vt_lookup, use_mb=args.mb_lookup,
-            yara_rules=args.yara_rules,
+            yara_rules=resolve_yara_rules(args.yara_rules),
             use_cache=not getattr(args, "no_cache", False))
         pre = verdict.build_verdict(
             file_identity={"name": file_path.name,
@@ -3983,7 +4000,7 @@ def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
               "nothing was scanned, looked up, or written.")
         return 0
     try:
-        result = triage.triage_file(file_path, yara_rules)
+        result = triage.triage_file(file_path, resolve_yara_rules(yara_rules))
         digest = evidence.sha256_file(file_path)
     except (triage.TriageError, FileNotFoundError) as exc:
         raise LabError(str(exc)) from exc

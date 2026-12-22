@@ -29,8 +29,12 @@ python lab.py run C:\Downloads\something-sketchy.exe --os win11
 (`--out DIR` to choose where). ClamAV runs locally by default if
 `clamscan` is installed (`--no-clamav` to skip); the VirusTotal **hash**
 lookup runs by default when `vt_api_key` is configured (`--no-vt-lookup`
-to skip); MalwareBazaar is opt-in (`--mb-lookup`); `--yara-rules DIR`
-adds a YARA scan. Only the file's SHA-256 ever leaves the machine —
+to skip); MalwareBazaar is opt-in (`--mb-lookup`); YARA runs
+automatically against the project's bundled starter ruleset in
+[yara_rules/](yara_rules/) (packer sections, suspicious
+PowerShell/mshta/regsvr32 launch patterns, classic VBA macro red flags)
+if the `yara` CLI is installed, and `--yara-rules DIR` overrides it with
+your own ruleset. Only the file's SHA-256 ever leaves the machine —
 never the file itself. The verdict is one of `malicious`, `suspicious`,
 `no_findings`, or `unknown` — deliberately never "safe": `no_findings`
 means nothing examined flagged it, not that it's harmless.
@@ -704,4 +708,41 @@ python -m unittest discover -s tests -v
 python lab.py --dry-run create --name plan-check --base-vm UbuntuBase --snapshot clean
 ```
 
-The tests do not require VirtualBox and do not start any VM.
+The tests do not require VirtualBox and do not start any VM. CI runs them on
+Ubuntu and Windows across Python 3.10 / 3.12 / 3.13 (see `.github/workflows/tests.yml`).
+
+## Shell completions
+
+Static tab-completion for every subcommand, shipped under `scripts/`:
+
+**bash** — pick one:
+```bash
+# This shell only:
+source scripts/sandbox-lab.bash-completion
+
+# Every bash shell (user, no root needed):
+mkdir -p ~/.local/share/bash-completion/completions
+cp scripts/sandbox-lab.bash-completion ~/.local/share/bash-completion/completions/lab.py
+```
+
+**zsh**:
+```zsh
+mkdir -p ~/.zsh/completions
+cp scripts/sandbox-lab.zsh-completion ~/.zsh/completions/_lab.py
+# Add once to ~/.zshrc if not there:  fpath=(~/.zsh/completions $fpath)
+```
+
+**PowerShell**:
+```powershell
+# This session only:
+. .\scripts\sandbox-lab.ps1-completion
+
+# Every new session:
+Add-Content $PROFILE ". $PWD\scripts\sandbox-lab.ps1-completion"
+```
+
+Then tab-complete after `python lab.py <TAB>`, `.\lab.ps1 <TAB>`, or
+`./lab.py <TAB>`. The completion scripts are static (they don't shell out
+to `lab.py --help` on every tab, which would be slow and fail when the
+config is broken); a test in the suite catches drift if the subcommand
+list ever changes without the completions getting updated.

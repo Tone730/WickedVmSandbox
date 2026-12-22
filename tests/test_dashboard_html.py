@@ -75,5 +75,71 @@ class RenderDashboardTests(unittest.TestCase):
         self.assertIn("<!DOCTYPE html>", html)
 
 
+class ActivitySparklineTests(unittest.TestCase):
+    """The sparkline is a small SVG histogram of audit events-per-hour for
+    the last 24 hours. These tests cover the pure bucketing logic and the
+    rendering's edge cases; precise visual output isn't pinned (bar widths
+    could change) -- what matters is correct bucketing and graceful
+    degradation."""
+
+    def _now_iso(self, hours_ago: int = 0) -> str:
+        import datetime as _dt
+        t = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=hours_ago)
+        return t.isoformat(timespec="seconds")
+
+    def test_empty_entries_returns_nothing(self):
+        # No sparkline for a completely quiet 24h window -- a flat zero row
+        # would be visual noise.
+        self.assertEqual(dashboard_html._render_activity_sparkline([]), "")
+
+    def test_entries_older_than_24h_do_not_render_the_sparkline(self):
+        # Same reasoning: everything beyond the window is "nothing recent."
+        entries = [{"utc": self._now_iso(hours_ago=48), "action": "triage"}]
+        self.assertEqual(dashboard_html._render_activity_sparkline(entries), "")
+
+    def test_recent_events_produce_an_svg_with_a_bar(self):
+        entries = [
+            {"utc": self._now_iso(hours_ago=0), "action": "create"},
+            {"utc": self._now_iso(hours_ago=1), "action": "triage"},
+            {"utc": self._now_iso(hours_ago=1), "action": "triage"},
+        ]
+        rendered = dashboard_html._render_activity_sparkline(entries)
+        self.assertIn("<svg", rendered)
+        self.assertIn("<rect", rendered)
+        # 3 events total across 2 populated bars.
+        self.assertIn("3</b> event(s)", rendered)
+
+    def test_non_parseable_timestamps_do_not_raise(self):
+        entries = [
+            {"utc": "not a date at all", "action": "triage"},
+            {"utc": None, "action": "triage"},
+            {},  # no utc at all
+            {"utc": self._now_iso(hours_ago=0), "action": "create"},
+        ]
+        rendered = dashboard_html._render_activity_sparkline(entries)
+        self.assertIn("1</b> event(s)", rendered)  # only the one with a real ts
+
+    def test_histogram_bucketing_is_24_hours_oldest_to_newest(self):
+        # Spread one event per hour across the window; expect the counts
+        # list to be exactly 24 long with every slot >= 1.
+        now_entries = []
+        for h in range(24):
+            now_entries.append({"utc": self._now_iso(hours_ago=h),
+                                 "action": "check"})
+        counts = dashboard_html._activity_last_24h_hist(now_entries)
+        self.assertEqual(len(counts), 24)
+        # Depending on wall-clock rounding across the hour boundary a
+        # single slot can be empty, so allow one; the bulk must be filled.
+        self.assertGreaterEqual(sum(1 for c in counts if c >= 1), 23)
+
+    def test_sparkline_is_included_in_full_dashboard_when_activity_present(self):
+        data = _sample_data(recent_activity=[
+            {"utc": self._now_iso(hours_ago=0), "action": "create"},
+        ])
+        html = dashboard_html.render_dashboard(data)
+        self.assertIn('class="sparkline"', html)
+        self.assertIn("<svg", html)
+
+
 if __name__ == "__main__":
     unittest.main()

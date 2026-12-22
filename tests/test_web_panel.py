@@ -198,7 +198,25 @@ class TestHostValidation(unittest.TestCase):
                 make_server(host, 0, {})
 
     def test_loopback_allowed(self):
+        # IPv6 availability is a property of the host OS/network stack, not
+        # of web_panel.py -- a machine with IPv6 disabled (some CI runners,
+        # some container sandboxes) will fail bind() with ENOSYS/EAFNOSUPPORT
+        # and that is not a bug in make_server. Skip `::1` cleanly in that
+        # case, same way socketserver.ThreadingHTTPServer's own tests do
+        # (see CPython's Lib/test/test_socketserver.py HAVE_IPV6 guard).
+        import socket as _socket
         for host in ("127.0.0.1", "localhost", "::1"):
+            if host == "::1":
+                try:
+                    probe = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+                except OSError:
+                    continue
+                try:
+                    probe.bind(("::1", 0))
+                except OSError:
+                    probe.close()
+                    continue
+                probe.close()
             server = make_server(host, 0, {})
             try:
                 self.assertGreater(server.server_address[1], 0)

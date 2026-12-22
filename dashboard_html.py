@@ -328,6 +328,24 @@ td.prose { font-family: var(--sans); color: var(--muted); }
 .bar-fill.warn { background: linear-gradient(90deg, var(--warn), color-mix(in srgb, var(--warn) 70%, var(--bad))); }
 .bar-fill.bad  { background: linear-gradient(90deg, var(--bad), color-mix(in srgb, var(--bad) 70%, #7a1e18)); }
 
+/* --- Activity sparkline --------------------------------------------------- */
+.sparkline {
+  color: var(--accent); margin-bottom: 0.9rem; padding-bottom: 0.75rem;
+  border-bottom: 1px dashed var(--border);
+}
+.sparkline-label {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-family: var(--mono); font-size: 0.74rem; color: var(--muted);
+  margin-bottom: 0.3rem;
+}
+.sparkline-label b { color: var(--text); font-weight: 600; }
+.sparkline-label .dim { color: var(--muted-2); }
+.sparkline rect {
+  transition: opacity 0.14s ease;
+}
+.sparkline:hover rect { opacity: 0.6; }
+.sparkline rect:hover { opacity: 1; }
+
 /* --- Timeline ------------------------------------------------------------- */
 .timeline {
   background: var(--surface); border: 1px solid var(--border);
@@ -595,16 +613,83 @@ def _render_network_profiles(profiles: list[dict[str, Any]]) -> str:
     </table>"""
 
 
+def _activity_last_24h_hist(entries: list[dict[str, Any]]) -> list[int]:
+    """Bucket audit entries into 24 one-hour bins ending at the latest
+    entry's UTC hour (or "now" if we can't parse one). Returns oldest->
+    newest counts so the sparkline reads left-to-right as time forward.
+    Non-parseable timestamps are counted as "unknown" and dropped from
+    the histogram -- they still appear in the timeline list below it, so
+    they aren't invisible."""
+    import datetime as _dt
+    hour_counts: dict[int, int] = {i: 0 for i in range(24)}
+    now = _dt.datetime.now(_dt.timezone.utc)
+    cutoff = now - _dt.timedelta(hours=24)
+    for entry in entries:
+        ts = entry.get("utc") if isinstance(entry, dict) else None
+        if not isinstance(ts, str):
+            continue
+        try:
+            parsed = _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+        delta_h = int((now - parsed).total_seconds() // 3600)
+        if 0 <= delta_h < 24:
+            hour_counts[23 - delta_h] += 1
+    return [hour_counts[i] for i in range(24)]
+
+
+def _render_activity_sparkline(entries: list[dict[str, Any]]) -> str:
+    """A tiny SVG bar-histogram of activity volume over the last 24 hours.
+    Zero-dependency (no Chart.js etc.), scales to the container width,
+    and gracefully degrades to nothing when the whole 24h is quiet."""
+    entries = _as_dict_list(entries)
+    counts = _activity_last_24h_hist(entries)
+    total = sum(counts)
+    if total == 0:
+        return ""  # a flat zero row would just be noise
+    peak = max(counts) or 1
+    # SVG viewBox is virtual coordinates; width/height style scales it.
+    # 24 bars + gaps across viewBox width 240 -> each bar gets 10 units.
+    bar_width = 8
+    gap = 2
+    chart_h = 36
+    bars = []
+    for i, n in enumerate(counts):
+        if n == 0:
+            continue
+        h = max(2, round(n * chart_h / peak))
+        x = i * (bar_width + gap)
+        y = chart_h - h
+        bars.append(
+            f'<rect x="{x}" y="{y}" width="{bar_width}" height="{h}" '
+            f'rx="1.5" fill="currentColor"><title>{n} event(s), '
+            f'{23 - i}h ago</title></rect>'
+        )
+    return (
+        f'<div class="sparkline" aria-label="activity volume, last 24 hours">'
+        f'<div class="sparkline-label">'
+        f'<span>Last 24h: <b>{total}</b> event(s), peak <b>{peak}</b>/h</span>'
+        f'<span class="dim">\u2190 24h ago &middot; now \u2192</span>'
+        f'</div>'
+        f'<svg viewBox="0 0 {24 * (bar_width + gap)} {chart_h}" '
+        f'preserveAspectRatio="none" style="width:100%;height:{chart_h}px">'
+        f'{"".join(bars)}</svg></div>'
+    )
+
+
 def _render_timeline(entries: list[dict[str, Any]]) -> str:
     entries = _as_dict_list(entries)
     if not entries:
         return '<div class="empty">No activity recorded yet.</div>'
+    spark = _render_activity_sparkline(entries)
     items = "".join(
         f'<li><span class="ts">{_e(entry.get("utc", "?"))}</span>'
         f'<span class="action">{_e(entry.get("action", "?"))}</span></li>'
         for entry in entries
     )
-    return f'<div class="timeline"><ol>{items}</ol></div>'
+    return f'<div class="timeline">{spark}<ol>{items}</ol></div>'
 
 
 def render_dashboard(data: dict[str, Any]) -> str:
