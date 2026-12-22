@@ -233,6 +233,15 @@ def _render_hero(result: dict, verdict: dict | None) -> str:
     </div>"""
 
 
+# A literal "unknown" placeholder styled like .empty but without the box
+# chrome -- used inline inside key/value lists. Extracted here so it can
+# be interpolated into an f-string without Python 3.10's backslash-inside-
+# f-string-braces restriction (PEP 701 relaxed that in 3.12, but we still
+# target 3.10 on CI).
+_EMPTY_INLINE = ('<span class="empty" style="padding:0;background:none;'
+                 'border:none;text-align:left">unknown</span>')
+
+
 def _render_identity_panel(result: dict) -> str:
     hashes = result.get("hashes") or {}
     rows = [
@@ -244,7 +253,7 @@ def _render_identity_panel(result: dict) -> str:
         ("SHA-256", result.get("sha256") or hashes.get("sha256")),
     ]
     dl = "".join(
-        f"<dt>{_style.esc(label)}</dt><dd>{_style.esc(value) if value else '<span class=\"empty\" style=\"padding:0;background:none;border:none;text-align:left\">unknown</span>'}</dd>"
+        f"<dt>{_style.esc(label)}</dt><dd>{_style.esc(value) if value else _EMPTY_INLINE}</dd>"
         for label, value in rows
     )
     return f'<div class="panel"><dl class="kv">{dl}</dl></div>'
