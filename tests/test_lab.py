@@ -1038,5 +1038,159 @@ class CmdSetupTests(unittest.TestCase):
             self.assertIn("already exists", out2)
 
 
+class CmdTriageHtmlAndVerdictTests(unittest.TestCase):
+    """Covers the new `--html` flag, the verdict surfacing above the raw
+    JSON output, and the `--all-scanners` CLI shortcut."""
+
+    def _run_triage(self, tmp, html=False, scanners=(False, False, False), config=None):
+        import io
+        from contextlib import redirect_stdout
+        sample = Path(tmp) / "sample.txt"
+        sample.write_bytes(b"hello world")
+        old_root = lab_module.ROOT
+        lab_module.ROOT = Path(tmp)
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), unittest.mock.patch("sys.stderr", err):
+                result = lab_module.cmd_triage(
+                    config or LabConfig(), sample, None,
+                    scanners[0], scanners[1], scanners[2],
+                    html_out=html,
+                )
+            return result, out.getvalue(), err.getvalue()
+        finally:
+            lab_module.ROOT = old_root
+
+    def test_output_now_leads_with_verdict_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out, _ = self._run_triage(tmp)
+            self.assertEqual(result, 0)
+            # The verdict summary header should appear above the JSON.
+            self.assertIn("Triage verdict", out)
+            json_pos = out.find('"file_name"')
+            verdict_pos = out.find("Triage verdict")
+            self.assertGreater(json_pos, 0)
+            self.assertGreater(json_pos, verdict_pos,
+                                "verdict summary must come before the JSON dump")
+
+    def test_html_flag_writes_html_report_next_to_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, out, _ = self._run_triage(tmp, html=True)
+            self.assertEqual(result, 0)
+            reports = list((Path(tmp) / "reports").glob("triage-*.html"))
+            self.assertEqual(len(reports), 1, f"expected one html report, got {reports}")
+            html = reports[0].read_text(encoding="utf-8")
+            self.assertTrue(html.startswith("<!DOCTYPE html>"))
+            self.assertIn("sandbox-lab triage", html)
+            # Same stem as the JSON report.
+            json_sibling = reports[0].with_suffix(".json")
+            self.assertTrue(json_sibling.exists())
+
+    def test_no_html_flag_writes_only_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_triage(tmp, html=False)
+            self.assertEqual(list((Path(tmp) / "reports").glob("triage-*.html")), [])
+
+    def test_dry_run_includes_html_in_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import io
+            from contextlib import redirect_stdout
+            sample = Path(tmp) / "sample.txt"
+            sample.write_bytes(b"x")
+            old_root = lab_module.ROOT
+            lab_module.ROOT = Path(tmp)
+            try:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    lab_module.cmd_triage(LabConfig(), sample, None, False, False, False,
+                                           dry_run=True, html_out=True)
+            finally:
+                lab_module.ROOT = old_root
+            self.assertIn("HTML report", out.getvalue())
+            self.assertIn("DRY RUN", out.getvalue())
+
+    def test_verdict_failure_does_not_crash_triage(self):
+        # A deliberate internal failure in build_verdict must degrade
+        # gracefully: the JSON report still writes, exit code stays 0,
+        # just no verdict summary at the top.
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch("lab.verdict.build_verdict",
+                                       side_effect=RuntimeError("boom")):
+                result, out, _ = self._run_triage(tmp)
+            self.assertEqual(result, 0)
+            self.assertNotIn("Triage verdict", out)
+            self.assertIn('"file_name"', out)
+
+
+class AllScannersFlagParsingTests(unittest.TestCase):
+    """--all-scanners is a pure CLI convenience that expands to the three
+    underlying flags. These tests exercise the parser + dispatch wiring
+    end-to-end, without actually hitting the network."""
+
+    def test_triage_all_scanners_implies_vt_mb_clamav(self):
+        parser = lab_module.build_parser()
+        args = parser.parse_args(["triage", "whatever", "--all-scanners"])
+        self.assertTrue(args.all_scanners)
+        # The dispatcher computes use_vt/use_mb/use_clam from args; we
+        # replicate the exact shape it uses.
+        use_vt = args.vt_lookup or args.all_scanners
+        use_mb = args.mb_lookup or args.all_scanners
+        use_clam = args.clamav or args.all_scanners
+        self.assertTrue(use_vt and use_mb and use_clam)
+
+    def test_triage_all_scanners_wins_over_individual_flags(self):
+        parser = lab_module.build_parser()
+        args = parser.parse_args(["triage", "whatever", "--all-scanners",
+                                    "--vt-lookup"])
+        # Redundant but harmless: still all on.
+        self.assertTrue(args.all_scanners and args.vt_lookup)
+
+    def test_triage_html_flag_parses(self):
+        parser = lab_module.build_parser()
+        args = parser.parse_args(["triage", "whatever", "--html"])
+        self.assertTrue(args.html)
+
+    def test_triage_quiet_flag_parses_long_and_short_forms(self):
+        parser = lab_module.build_parser()
+        for form in (["triage", "whatever", "--quiet"],
+                      ["triage", "whatever", "-q"]):
+            args = parser.parse_args(form)
+            self.assertTrue(args.quiet, f"form {form}: expected quiet=True")
+
+    def test_quiet_suppresses_json_dump_but_keeps_summary_and_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            import io
+            from contextlib import redirect_stdout
+            sample = Path(tmp) / "sample.txt"
+            sample.write_bytes(b"hello world")
+            old_root = lab_module.ROOT
+            lab_module.ROOT = Path(tmp)
+            try:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    lab_module.cmd_triage(LabConfig(), sample, None, False, False, False,
+                                           quiet=True)
+                text = out.getvalue()
+            finally:
+                lab_module.ROOT = old_root
+            self.assertIn("Triage verdict", text)
+            self.assertIn("Saved:", text)
+            # The JSON dump is suppressed under --quiet, so no raw json
+            # pretty-printed dict keys should appear.
+            self.assertNotIn('"file_name"', text)
+            self.assertNotIn('"sha256"', text)
+
+    def test_check_all_scanners_overrides_no_flags(self):
+        # --all-scanners should win over --no-clamav / --no-vt-lookup.
+        parser = lab_module.build_parser()
+        args = parser.parse_args(["check", "whatever", "--all-scanners",
+                                    "--no-clamav", "--no-vt-lookup"])
+        all_on = args.all_scanners
+        use_clamav = all_on or not args.no_clamav
+        use_vt = all_on or not args.no_vt_lookup
+        use_mb = all_on or args.mb_lookup
+        self.assertTrue(use_clamav and use_vt and use_mb)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -768,132 +768,193 @@ def _esc(value: Any) -> str:
 
 
 def render_html(report: dict) -> str:
+    """Render a verdict report as a themed HTML page.
+
+    Uses report_style.py so the verdict bundle, the dashboard, and the
+    triage HTML report all share one visual design system (dark/light
+    theme, card layout, pills, typography)."""
+    import report_style as _rs  # local import avoids a circular at module load
+
     verdict = report.get("verdict") if report.get("verdict") in VERDICTS else "unknown"
     file_info = report.get("file") or {}
-    reasons = "".join(f"<li>{_esc(r)}</li>" for r in report.get("reasons") or []) \
-        or '<li class="empty">none recorded</li>'
+    verdict_kind = {"malicious": "bad", "suspicious": "warn",
+                    "no_findings": "ok", "unknown": "muted"}[verdict]
+    score = report.get("score") or 0
+    try:
+        score_int = int(score)
+    except (TypeError, ValueError):
+        score_int = 0
+    ring_pct = max(0, min(100, score_int))
+    ring_color = ("var(--bad)" if score_int >= 100 else
+                  "var(--warn)" if score_int >= 50 else
+                  "var(--accent)" if score_int > 0 else "var(--ok)")
+
+    def _row(label: str, value: Any) -> str:
+        if value is None or value == "":
+            value_html = '<span class="empty" style="padding:0;background:none;border:none;text-align:left">unknown</span>'
+        else:
+            value_html = _esc(value)
+        return f"<dt>{_esc(label)}</dt><dd>{value_html}</dd>"
+
+    hero = f"""
+    <div class="panel" style="display:grid;grid-template-columns:1fr auto;gap:1.5rem;align-items:center;margin-bottom:1.5rem">
+      <div>
+        <h2 style="font-family:var(--mono);color:var(--text-strong);font-size:1.05rem;margin:0 0 0.3rem;text-transform:none;letter-spacing:0;word-break:break-all">{_esc(file_info.get('name') or 'unknown')}</h2>
+        <div style="color:var(--muted);font-size:0.82rem;font-family:var(--mono);margin-bottom:0.7rem">{_esc(file_info.get('size_bytes'))} bytes &middot; {_esc(file_info.get('type') or 'unknown')}</div>
+        <div style="color:var(--muted);font-size:0.75rem;font-family:var(--mono);word-break:break-all">{_esc(file_info.get('sha256') or '')}</div>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:center;gap:0.3rem;min-width:140px">
+        <div style="--size:110px;--thickness:10px;width:var(--size);height:var(--size);border-radius:50%;
+                    display:inline-flex;align-items:center;justify-content:center;position:relative;
+                    background:conic-gradient({ring_color} calc({ring_pct} * 1%),var(--surface-2) 0)">
+          <div style="position:absolute;inset:10px;border-radius:50%;background:var(--surface)"></div>
+          <div style="position:relative;z-index:1;font-family:var(--mono);font-weight:700;font-size:1.7rem;color:var(--text-strong);letter-spacing:-0.02em">{_esc(score_int)}<span style="font-size:1rem;color:var(--muted);font-weight:500">/100</span></div>
+        </div>
+        <div>{_rs.pill(verdict.upper(), verdict_kind)}</div>
+        <div style="color:var(--muted);font-size:0.72rem;font-family:var(--mono)">confidence: {_esc(report.get('confidence') or 'unknown')}</div>
+      </div>
+    </div>"""
+
+    identity_kv = (
+        _row("File", file_info.get('name'))
+        + _row("Size", f"{file_info.get('size_bytes')} bytes" if file_info.get('size_bytes') else None)
+        + _row("Type", file_info.get('type'))
+        + _row("SHA-256", file_info.get('sha256'))
+        + _row("Generated", report.get('generated_at_utc'))
+    )
+    identity_panel = f'<div class="panel"><dl class="kv">{identity_kv}</dl></div>'
+
+    reasons_items = "".join(f"<li>{_esc(r)}</li>" for r in report.get("reasons") or []) \
+        or '<li class="empty" style="padding:0;background:none;border:none;text-align:left">none recorded</li>'
+    reasons_panel = f'<div class="panel"><ul style="margin:0;padding-left:1.2rem">{reasons_items}</ul></div>'
+
     findings = report.get("findings") or []
     finding_rows = "".join(
         f'<tr><td class="sev-{_esc(f.get("severity"))}">{_esc(f.get("severity"))}</td>'
         f"<td>{_esc(f.get('source'))}</td><td>{_esc(f.get('title'))}</td>"
-        f"<td>{_esc(f.get('detail'))}</td></tr>"
+        f"<td class=\"prose\">{_esc(f.get('detail'))}</td></tr>"
         for f in findings if isinstance(f, dict)
-    ) or '<tr><td colspan="4" class="empty">No findings recorded</td></tr>'
+    )
+    findings_html = (f'<table class="sl"><thead><tr><th>Severity</th><th>Source</th>'
+                     f'<th>Finding</th><th>Detail</th></tr></thead><tbody>{finding_rows}</tbody></table>'
+                     if finding_rows else '<div class="empty">No findings recorded.</div>')
+
+    def _scanner_status_pill(status: str) -> str:
+        kind = {"detection": "bad", "no_detection": "ok", "error": "warn",
+                "not_configured": "muted", "not_examined": "muted"}.get(status, "muted")
+        return _rs.pill(status, kind)
+
     scanner_rows = "".join(
-        f"<tr><td>{_esc(name)}</td><td>{_esc(result.get('status'))}</td>"
-        f"<td>{_esc(result.get('detail'))}</td></tr>"
+        f"<tr><td>{_esc(name)}</td><td>{_scanner_status_pill(str(result.get('status')))}</td>"
+        f"<td class=\"prose\">{_esc(result.get('detail'))}</td></tr>"
         for name, result in (report.get("scanners") or {}).items()
         if isinstance(result, dict)
-    ) or '<tr><td colspan="3" class="empty">No scanners run</td></tr>'
+    )
+    scanners_html = (f'<table class="sl"><thead><tr><th>Scanner</th><th>Status</th>'
+                     f'<th>Detail</th></tr></thead><tbody>{scanner_rows}</tbody></table>'
+                     if scanner_rows else '<div class="empty">No scanners run.</div>')
 
-    network_html = ""
-    network = report.get("network")
-    if network:
-        domains = "".join(f"<li><code>{_esc(d)}</code></li>"
-                          for d in network.get("domains") or []) \
-            or '<li class="empty">none</li>'
-        ips = "".join(f"<li><code>{_esc(i)}</code></li>"
-                      for i in network.get("ips") or []) \
-            or '<li class="empty">none</li>'
-        http_items = "".join(
-            f"<li>{_esc(r.get('method'))} <code>{_esc(r.get('host'))}"
-            f"{_esc(r.get('uri'))}</code></li>"
-            for r in (network.get("http_requests") or [])[:20]
-            if isinstance(r, dict)) or '<li class="empty">none</li>'
-        network_html = f"""
-<h2>Network</h2>
-<p>Packets: {_esc(network.get('packet_count'))} ({_esc(network.get('malformed'))} malformed)</p>
-<p>Domains</p><ul>{domains}</ul>
-<p>IPs</p><ul>{ips}</ul>
-<p>HTTP requests</p><ul>{http_items}</ul>"""
-
+    # Layers table
     layers = report.get("layers") or {}
     layer_rows = "".join(
         f"<tr><td>{_esc(layer)}</td><td>{_esc(entry.get('findings'))}</td>"
-        f"<td>{_esc(entry.get('score', ''))}</td><td>"
+        f"<td>{_esc(entry.get('score', ''))}</td><td class=\"prose\">"
         + _esc(", ".join(f"{k}:{v}" for k, v in
                          sorted((entry.get("severities") or {}).items())))
         + "</td></tr>"
         for layer, entry in sorted(layers.items()) if isinstance(entry, dict))
-    techniques = report.get("evasion_techniques") or []
-    technique_items = "".join(f"<li>{_esc(t)}</li>" for t in techniques)
-    layers_html = ""
-    if layer_rows:
-        layers_html += ("<h2>Detection layers</h2><table><thead><tr>"
-                        "<th>Layer</th><th>Findings</th><th>Score</th>"
-                        "<th>Severities</th></tr></thead><tbody>"
-                        + layer_rows + "</tbody></table>")
-    if technique_items:
-        layers_html += ("<h2>Anti-VM / anti-sandbox checks detected in "
-                        "sample</h2><ul>" + technique_items + "</ul>"
-                        "<p><em>Detected and reported only. Legitimate "
-                        "software sometimes checks its environment.</em></p>")
+    layers_html = (f'<section><h2>{_rs.icon("overview")} Detection layers</h2>'
+                   f'<table class="sl"><thead><tr><th>Layer</th><th>Findings</th>'
+                   f'<th>Score</th><th>Severities</th></tr></thead><tbody>{layer_rows}</tbody></table></section>'
+                   if layer_rows else "")
 
+    techniques = report.get("evasion_techniques") or []
+    technique_html = ""
+    if techniques:
+        items = "".join(f"<li>{_esc(t)}</li>" for t in techniques)
+        technique_html = (f'<section><h2>{_rs.icon("bug")} Anti-VM / anti-sandbox checks</h2>'
+                          f'<div class="panel"><ul style="margin:0;padding-left:1.2rem">{items}</ul>'
+                          f'<p style="color:var(--muted);font-style:italic;margin:0.7rem 0 0">Detected and reported only. '
+                          f'Legitimate software sometimes checks its environment.</p></div></section>')
+
+    tags_html = ""
     if report.get("family_tags"):
-        layers_html += ("<h2>Family / threat tags</h2><ul>"
-                        + "".join(f"<li>{_esc(t)}</li>"
-                                  for t in report["family_tags"])
-                        + "</ul>")
+        items = "".join(f"<li>{_esc(t)}</li>" for t in report["family_tags"])
+        tags_html = (f'<section><h2>{_rs.icon("flag")} Family / threat tags</h2>'
+                     f'<div class="panel"><ul style="margin:0;padding-left:1.2rem">{items}</ul></div></section>')
+
+    attack_html = ""
     if report.get("attack_techniques"):
-        layers_html += ("<h2>MITRE ATT&CK techniques</h2><ul>"
-                        + "".join(f"<li>{_esc(t.get('id'))} "
-                                  f"{_esc(t.get('name'))}</li>"
-                                  for t in report["attack_techniques"]
-                                  if isinstance(t, dict))
-                        + "</ul>")
+        items = "".join(f"<li><code>{_esc(t.get('id'))}</code> {_esc(t.get('name'))}</li>"
+                         for t in report["attack_techniques"] if isinstance(t, dict))
+        attack_html = (f'<section><h2>{_rs.icon("shield")} MITRE ATT&amp;CK techniques</h2>'
+                       f'<div class="panel"><ul style="margin:0;padding-left:1.2rem">{items}</ul></div></section>')
+
+    network_html = ""
+    network = report.get("network")
+    if network:
+        domain_items = "".join(f"<li><code>{_esc(d)}</code></li>"
+                                for d in network.get("domains") or []) \
+            or '<li class="empty" style="padding:0;background:none;border:none;text-align:left">none</li>'
+        ip_items = "".join(f"<li><code>{_esc(i)}</code></li>"
+                            for i in network.get("ips") or []) \
+            or '<li class="empty" style="padding:0;background:none;border:none;text-align:left">none</li>'
+        http_items = "".join(
+            f"<li>{_esc(r.get('method'))} <code>{_esc(r.get('host'))}{_esc(r.get('uri'))}</code></li>"
+            for r in (network.get("http_requests") or [])[:20]
+            if isinstance(r, dict)
+        ) or '<li class="empty" style="padding:0;background:none;border:none;text-align:left">none</li>'
+        network_html = (
+            f'<section><h2>{_rs.icon("network")} Network</h2>'
+            f'<div class="panel">'
+            f'<p style="margin:0 0 0.7rem;color:var(--muted);font-size:0.82rem">'
+            f'Packets: <b>{_esc(network.get("packet_count"))}</b>'
+            f' ({_esc(network.get("malformed"))} malformed)</p>'
+            f'<h3>Domains</h3><ul style="margin:0 0 0.7rem;padding-left:1.2rem">{domain_items}</ul>'
+            f'<h3>IPs</h3><ul style="margin:0 0 0.7rem;padding-left:1.2rem">{ip_items}</ul>'
+            f'<h3>HTTP requests</h3><ul style="margin:0;padding-left:1.2rem">{http_items}</ul>'
+            f'</div></section>'
+        )
+
     _run_meta = report.get("run") or {}
     _timeline = _run_meta.get("timeline") if isinstance(_run_meta, dict) else None
+    timeline_html = ""
     if _timeline:
-        layers_html += ("<h2>Event timeline</h2><ul>"
-                        + "".join(f"<li>{_esc(e.get('t'))} "
-                                  f"{_esc(e.get('event'))}</li>"
-                                  for e in _timeline
-                                  if isinstance(e, dict))
-                        + "</ul>")
+        items = "".join(
+            f'<li><span style="color:var(--muted);font-family:var(--mono);font-size:0.72rem;margin-right:0.6rem">{_esc(e.get("t"))}</span>'
+            f'<span style="font-family:var(--mono);color:var(--text-strong)">{_esc(e.get("event"))}</span></li>'
+            for e in _timeline if isinstance(e, dict)
+        )
+        timeline_html = (f'<section><h2>{_rs.icon("clock")} Event timeline</h2>'
+                         f'<div class="panel"><ul style="margin:0;padding-left:1.2rem;list-style:none">{items}</ul></div></section>')
 
     run_html = ""
     run = report.get("run")
-    if run:
-        rows = "".join(f"<tr><td>{_esc(k)}</td><td>{_esc(v)}</td></tr>"
-                       for k, v in run.items())
-        run_html = f"<h2>Run</h2><table><tbody>{rows}</tbody></table>"
+    if run and isinstance(run, dict):
+        rows = "".join(f"<tr><td>{_esc(k)}</td><td class=\"prose\">{_esc(v)}</td></tr>"
+                        for k, v in run.items())
+        if rows:
+            run_html = (f'<section><h2>{_rs.icon("server")} Run</h2>'
+                        f'<table class="sl"><tbody>{rows}</tbody></table></section>')
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Sandbox verdict: {_esc(verdict)}</title>
-<style>{_HTML_STYLE}</style>
-</head>
-<body>
-<h1>Sandbox verdict</h1>
-<p class="verdict {verdict}">{_esc(verdict)}</p>
-<p>File: <code>{_esc(file_info.get('name') or 'unknown')}</code> &middot;
-Size: {_esc(file_info.get('size_bytes'))} bytes &middot;
-Type: {_esc(file_info.get('type') or 'unknown')} &middot;
-Score: {_esc(report.get('score'))} &middot;
-Confidence: {_esc(report.get('confidence') or 'unknown')}</p>
-<p>SHA-256: <code>{_esc(file_info.get('sha256') or 'unknown')}</code></p>
-<p>Generated: {_esc(report.get('generated_at_utc'))}</p>
-<h2>Reasons</h2>
-<ul>{reasons}</ul>
-{layers_html}
-<h2>Findings</h2>
-<table>
-<thead><tr><th>Severity</th><th>Source</th><th>Finding</th><th>Detail</th></tr></thead>
-<tbody>{finding_rows}</tbody>
-</table>
-<h2>Scanners</h2>
-<table>
-<thead><tr><th>Scanner</th><th>Status</th><th>Detail</th></tr></thead>
-<tbody>{scanner_rows}</tbody>
-</table>
-{network_html}
-{run_html}
-<p><em>{_esc(report.get('disclaimer') or _DISCLAIMER)}</em></p>
-</body>
-</html>
-"""
+    body = (
+        _rs.header_html("sandbox-lab verdict", report.get('generated_at_utc') or '')
+        + hero
+        + f'<section><h2>{_rs.icon("file")} File identity</h2>{identity_panel}</section>'
+        + f'<section><h2>{_rs.icon("activity")} Reasons</h2>{reasons_panel}</section>'
+        + layers_html + technique_html + tags_html + attack_html
+        + f'<section><h2>{_rs.icon("flag")} Findings</h2>{findings_html}</section>'
+        + f'<section><h2>{_rs.icon("scan")} Scanners</h2>{scanners_html}</section>'
+        + network_html + run_html + timeline_html
+        + f'<section><h2>{_rs.icon("shield")} Disclaimer</h2>'
+        + f'<div class="panel"><p style="margin:0;color:var(--muted);font-size:0.82rem">{_esc(report.get("disclaimer") or _DISCLAIMER)}</p></div></section>'
+    )
+
+    return _rs.full_page(
+        title=f"verdict: {verdict}",
+        body_html=body,
+        footer_note="Verdict bundle generated by lab.py check / run.",
+    )
 
 
 def write_report_bundle(report: dict, output_dir: str | Path) -> dict[str, Path]:

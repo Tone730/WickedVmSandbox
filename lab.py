@@ -46,6 +46,7 @@ import report_html
 import report_summary
 import sinkhole as sinkhole_module
 import triage
+import triage_html
 import verdict
 import vt_lookup
 import web_panel
@@ -2539,9 +2540,12 @@ def cmd_run(lab: "Lab", config: LabConfig, args: argparse.Namespace) -> int:
     _timeline_event(timeline, "run started")
     try:
         print(c_bold(f"[1/6] Checking {file_path.name} before it goes near a VM..."))
+        all_on = getattr(args, "all_scanners", False)
         triage_result, scanners, digest = _analyze_file(
-            config, file_path, use_clamav=not args.no_clamav,
-            use_vt=not args.no_vt_lookup, use_mb=args.mb_lookup,
+            config, file_path,
+            use_clamav=all_on or not args.no_clamav,
+            use_vt=all_on or not args.no_vt_lookup,
+            use_mb=all_on or args.mb_lookup,
             yara_rules=resolve_yara_rules(args.yara_rules),
             use_cache=not getattr(args, "no_cache", False))
         pre = verdict.build_verdict(
@@ -2988,12 +2992,13 @@ def cmd_check_batch(config: LabConfig, files: list[Path],
                        "Next: split the folder.")
     rows = []
     worst = 0
+    all_on = getattr(args, "all_scanners", False)
     for target in targets:
         try:
             code = cmd_check(config, target, None,
-                             use_clamav=not args.no_clamav,
-                             use_vt=not args.no_vt_lookup,
-                             use_mb=args.mb_lookup,
+                             use_clamav=all_on or not args.no_clamav,
+                             use_vt=all_on or not args.no_vt_lookup,
+                             use_mb=all_on or args.mb_lookup,
                              yara_rules=args.yara_rules,
                              dry_run=args.dry_run,
                              use_cache=not args.no_cache,
@@ -3989,11 +3994,13 @@ def cmd_base_images(config: LabConfig) -> int:
 
 def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
                 check_vt: bool, check_mb: bool, check_clamav: bool,
-                dry_run: bool = False) -> int:
+                dry_run: bool = False, html_out: bool = False,
+                quiet: bool = False) -> int:
     if dry_run:
         extras = [name for name, wanted in (("VirusTotal lookup", check_vt),
                                             ("MalwareBazaar lookup", check_mb),
-                                            ("ClamAV scan", check_clamav)) if wanted]
+                                            ("ClamAV scan", check_clamav),
+                                            ("HTML report", html_out)) if wanted]
         print(f"DRY RUN: would statically triage {file_path}"
               + (f" with {', '.join(extras)}" if extras else "")
               + f" and write a report under {ROOT / 'reports'}; "
@@ -4020,6 +4027,29 @@ def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
         result["malware_bazaar"] = malware_bazaar.lookup_hash(digest, config.mb_auth_key)
     if check_clamav:
         result["clamav"] = clamav_scan.scan_file(file_path)
+
+    # Reuse the existing verdict pipeline so `triage` and `check` agree on
+    # severity -- one scoring engine, surfaced consistently. Shape the raw
+    # scanner dicts the way verdict._normalize_scanners expects (matches
+    # the keys already used by check / verdict.render_html).
+    scanners_for_verdict: dict = {}
+    if "clamav" in result:
+        scanners_for_verdict["clamav"] = result["clamav"]
+    if "virustotal" in result:
+        scanners_for_verdict["virustotal"] = result["virustotal"]
+    if "malware_bazaar" in result:
+        scanners_for_verdict["malwarebazaar"] = result["malware_bazaar"]
+    try:
+        v = verdict.build_verdict(
+            file_identity={"name": file_path.name,
+                            "size": file_path.stat().st_size,
+                            "sha256": digest},
+            triage=result,
+            scanners=scanners_for_verdict,
+        )
+    except Exception:  # verdict mustn't crash triage -- degrade gracefully
+        v = None
+
     target = ROOT / "reports" / f"triage-{digest[:12]}.json"
     target.parent.mkdir(exist_ok=True)
     target.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -4027,9 +4057,31 @@ def cmd_triage(config: LabConfig, file_path: Path, yara_rules: Path | None,
                      high_entropy=result["high_entropy"],
                      vt_malicious=result.get("virustotal", {}).get("malicious"),
                      mb_found=result.get("malware_bazaar", {}).get("found"),
-                     clamav_infected=result.get("clamav", {}).get("infected"))
-    print(json.dumps(result, indent=2))
+                     clamav_infected=result.get("clamav", {}).get("infected"),
+                     verdict=(v or {}).get("verdict"),
+                     score=(v or {}).get("score"))
+
+    # Human-readable summary at the top so a glance tells you the story.
+    if v and isinstance(v, dict):
+        label = str(v.get("verdict", "unknown")).upper()
+        score = v.get("score", 0)
+        color = {"MALICIOUS": c_bad, "SUSPICIOUS": c_warn,
+                 "NO_FINDINGS": c_ok, "UNKNOWN": c_dim}.get(label, c_dim)
+        print(c_bold("Triage verdict"))
+        print(f"  Verdict: {color(label)}  Score: {c_bold(str(score))}/100 "
+              f"(confidence: {v.get('confidence', '?')})")
+        for r in (v.get("reasons") or [])[:3]:
+            print(f"   - {c_dim(str(r))}")
+        print()
+    if not quiet:
+        print(json.dumps(result, indent=2))
     print(f"Saved: {target}")
+
+    if html_out:
+        html_target = target.with_suffix(".html")
+        html_target.write_text(triage_html.render_triage(result, v), encoding="utf-8")
+        print(f"Saved: {html_target}")
+
     return 0
 
 
@@ -4588,6 +4640,14 @@ def build_parser() -> argparse.ArgumentParser:
     triage_cmd.add_argument("--clamav", action="store_true",
                              help="also scan the file locally with clamscan if installed "
                                   "(free, offline; `apt install clamav` / `brew install clamav`)")
+    triage_cmd.add_argument("--all-scanners", action="store_true",
+                             help="shortcut: turn on --vt-lookup, --mb-lookup and --clamav at once")
+    triage_cmd.add_argument("--html", action="store_true",
+                             help="also write a themed HTML report (reports/triage-<prefix>.html) "
+                                  "with the same look-and-feel as `lab.py dashboard`")
+    triage_cmd.add_argument("--quiet", "-q", action="store_true",
+                             help="skip the full JSON dump; print only the verdict summary "
+                                  "and the saved-report path (handy for scripts)")
 
     def _add_scanner_flags(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--no-clamav", action="store_true",
@@ -4596,6 +4656,9 @@ def build_parser() -> argparse.ArgumentParser:
                             help="skip the VirusTotal hash lookup (on by default when vt_api_key is configured; sends only the SHA-256)")
         parser.add_argument("--mb-lookup", action="store_true",
                             help="also check the SHA-256 against abuse.ch MalwareBazaar (hash only, never the file)")
+        parser.add_argument("--all-scanners", action="store_true",
+                            help="shortcut: force every scanner on -- ClamAV + VT + MalwareBazaar "
+                                 "(equivalent to not passing --no-clamav / --no-vt-lookup and adding --mb-lookup)")
         parser.add_argument("--yara-rules", type=Path, default=None,
                             help="directory of YARA rules for static triage")
         parser.add_argument("--no-cache", action="store_true",
@@ -4898,13 +4961,19 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_cape_summary(config, args.task_id, args.html, args.export_iocs,
                                     args.notify, dry_run=args.dry_run)
         if args.command == "check":
+            # --all-scanners forces every scanner on: overrides --no-clamav /
+            # --no-vt-lookup and implies --mb-lookup.
+            all_on = getattr(args, "all_scanners", False)
+            use_clamav = all_on or not args.no_clamav
+            use_vt = all_on or not args.no_vt_lookup
+            use_mb = all_on or args.mb_lookup
             if args.folder is not None or len(args.file_path) != 1:
                 return cmd_check_batch(config, args.file_path,
                                        args.folder, args)
             return cmd_check(config, args.file_path[0], args.out,
-                             use_clamav=not args.no_clamav,
-                             use_vt=not args.no_vt_lookup,
-                             use_mb=args.mb_lookup,
+                             use_clamav=use_clamav,
+                             use_vt=use_vt,
+                             use_mb=use_mb,
                              yara_rules=args.yara_rules,
                              dry_run=args.dry_run,
                              use_cache=not args.no_cache,
@@ -4948,9 +5017,13 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tune(Lab(config, vbox), args.name, args.profile,
                             dry_run=args.dry_run)
         if args.command == "triage":
+            use_vt = args.vt_lookup or args.all_scanners
+            use_mb = args.mb_lookup or args.all_scanners
+            use_clam = args.clamav or args.all_scanners
             return cmd_triage(config, args.file_path, args.yara_rules,
-                               args.vt_lookup, args.mb_lookup, args.clamav,
-                               dry_run=args.dry_run)
+                               use_vt, use_mb, use_clam,
+                               dry_run=args.dry_run, html_out=args.html,
+                               quiet=args.quiet)
         if args.command == "mcp-server":
             if args.dry_run:
                 print("DRY RUN: would start the MCP stdio server"

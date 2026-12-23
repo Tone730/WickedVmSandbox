@@ -26,7 +26,9 @@ python lab.py run C:\Downloads\something-sketchy.exe --os win11
 
 `check` runs static triage plus scanners and writes a report bundle
 (`report.json` / `report.html` / `report.md`) under `reports/`
-(`--out DIR` to choose where). ClamAV runs locally by default if
+(`--out DIR` to choose where). The HTML page uses the same themed
+design system as `lab.py dashboard` (dark/light theme, color-coded
+verdict ring, scanner status pills). ClamAV runs locally by default if
 `clamscan` is installed (`--no-clamav` to skip); the VirusTotal **hash**
 lookup runs by default when `vt_api_key` is configured (`--no-vt-lookup`
 to skip); MalwareBazaar is opt-in (`--mb-lookup`); YARA runs
@@ -34,8 +36,18 @@ automatically against the project's bundled starter ruleset in
 [yara_rules/](yara_rules/) (packer sections, suspicious
 PowerShell/mshta/regsvr32 launch patterns, classic VBA macro red flags)
 if the `yara` CLI is installed, and `--yara-rules DIR` overrides it with
-your own ruleset. Only the file's SHA-256 ever leaves the machine —
-never the file itself. The verdict is one of `malicious`, `suspicious`,
+your own ruleset. Or `--all-scanners` turns every scanner on in one flag.
+Only the file's SHA-256 ever leaves the machine — never the file itself.
+
+Lighter cousin for a single quick look: **`lab.py triage FILE`** does
+just the static triage, now opens with a colored verdict/score summary,
+reuses the same scoring engine as `check`, and takes the same
+`--vt-lookup` / `--mb-lookup` / `--clamav` / `--all-scanners` flags.
+Add `--html` to also write a themed HTML report (same design as the
+dashboard), or `--quiet` / `-q` to skip the full JSON dump and print
+only the verdict line and the saved-report path (handy for scripts).
+
+The verdict is one of `malicious`, `suspicious`,
 `no_findings`, or `unknown` — deliberately never "safe": `no_findings`
 means nothing examined flagged it, not that it's harmless.
 
