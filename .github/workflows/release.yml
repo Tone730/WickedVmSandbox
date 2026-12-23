@@ -1,0 +1,146 @@
+name: release
+
+# Builds standalone PyInstaller binaries for Windows, Linux, and macOS
+# whenever a version tag is pushed (e.g. `git tag v1.3.0 && git push --tags`),
+# and attaches them to the matching GitHub Release.
+#
+# The release itself is created (or re-used) by this workflow -- so one
+# `git push --tags` is the whole release process. The release page gets:
+#   - lab.exe              (Windows x86_64 standalone)
+#   - lab-linux-x86_64     (Linux  x86_64 standalone)
+#   - lab-macos-arm64      (macOS  arm64  standalone)
+#   - sandbox-lab-source.zip (the source tree itself, for people who
+#     want to run from source without cloning)
+#
+# A manual dry-run is also possible via workflow_dispatch -- useful to
+# build-smoke the artifacts before cutting an actual release.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag name to attach artifacts to (must already exist as a release or will be created as a draft)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write  # for creating/uploading release assets
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: lab.exe
+            built_path: dist/lab.exe
+          - os: ubuntu-latest
+            artifact_name: lab-linux-x86_64
+            built_path: dist/lab
+          - os: macos-latest
+            artifact_name: lab-macos-arm64
+            built_path: dist/lab
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip && python -m pip install pyinstaller
+
+      - name: Build
+        run: python -m PyInstaller --clean lab.spec
+
+      - name: Smoke test (--version)
+        shell: bash
+        run: ${{ matrix.built_path }} --version
+
+      - name: Smoke test (status --no-color)
+        shell: bash
+        run: ${{ matrix.built_path }} status --no-color
+
+      - name: Smoke test (dry-run create)
+        shell: bash
+        run: ${{ matrix.built_path }} --dry-run create plan-check --base-vm UbuntuBase --snapshot clean
+
+      - name: Rename to platform-specific artifact
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          cp "${{ matrix.built_path }}" "artifacts/${{ matrix.artifact_name }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: artifacts/${{ matrix.artifact_name }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')  # skip on workflow_dispatch
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Package source zip
+        run: |
+          # A convenience: zip the source tree minus git/dist/build/__pycache__
+          # so users who want to run from source can grab one file.
+          zip -r artifacts/sandbox-lab-source.zip . \
+              -x '*.git*' 'dist/*' 'build/*' '*/__pycache__/*' \
+              '*.pyc' 'artifacts/*' '.github/*'
+
+      - name: Create or update release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/lab.exe
+            artifacts/lab-linux-x86_64
+            artifacts/lab-macos-arm64
+            artifacts/sandbox-lab-source.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          body: |
+            ## Downloads
+
+            | Platform  | File |
+            |-----------|------|
+            | Windows   | `lab.exe` |
+            | Linux     | `lab-linux-x86_64` |
+            | macOS     | `lab-macos-arm64` |
+            | Source    | `sandbox-lab-source.zip` |
+
+            All three binaries are standalone -- Python is **not** required
+            on the target machine. They write their runtime state (runs/,
+            logs/, reports/, config.json) next to the executable itself.
+
+            **Install (Windows):**
+            1. Download `lab.exe` to a folder (e.g. `C:\Users\you\sandbox-lab\`).
+            2. Open PowerShell in that folder.
+            3. `.\lab.exe setup`
+            4. `.\lab.exe doctor`
+
+            See `README.md` in the source zip, or
+            [INSTALL.md](https://github.com/Tone730/WickedVmSandbox/blob/main/INSTALL.md)
+            on the repo, for the full walkthrough.
+
+            **Security note:** this project handles untrusted software by
+            design. Read `SECURITY.md` before running a real sample. The
+            local VirtualBox controller is for ordinary application testing,
+            not a guarantee of containment for hostile code.

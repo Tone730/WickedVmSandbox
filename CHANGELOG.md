@@ -4,6 +4,55 @@
 
 Combined polish pass across four tracks (merged in #7, #5, #6, #8).
 
+### Standalone exe + automated release pipeline
+
+Ships a true no-Python-install-needed binary of sandbox-lab, plus a
+GitHub Actions workflow that auto-builds + attaches it (and matching
+Linux/macOS binaries) to every tagged release.
+
+- `lab.spec` — PyInstaller spec that bundles Python + every project
+  module + the read-only assets (docs/, yara_rules/, config.example.json,
+  lab.ps1, README.md, SECURITY.md, CHANGELOG.md, LICENSE) into a single
+  executable. UPX is explicitly disabled because this is a malware-triage
+  tool and shipping a packed binary ourselves would be user-hostile.
+- `scripts/build-exe.ps1` (Windows) and `scripts/build-exe.sh` (Linux/
+  macOS) — one-command local builds. Both install PyInstaller to the
+  user site if missing, clean `dist/` and `build/`, run PyInstaller,
+  and smoke-test the result with `--version` before claiming success.
+- `.github/workflows/release.yml` — on every `v*.*.*` tag push, builds
+  Windows + Linux + macOS binaries in parallel on GitHub-hosted
+  runners, smoke-tests each with `--version` / `status --no-color` /
+  `--dry-run create`, and attaches them to a GitHub Release alongside
+  a `sandbox-lab-source.zip` for folks who'd rather run from source.
+  `git tag v1.3.0 && git push --tags` is the whole release process.
+- `lab.py`: split `ROOT` (writable runtime state -- runs/, logs/,
+  reports/, config.json) from `BUNDLE_ROOT` (read-only bundled assets).
+  In a source checkout they're the same directory; in a frozen
+  PyInstaller build, `ROOT` is set from a new
+  `WICKEDVMSANDBOX_WORKDIR` env var (else the directory next to the
+  exe), while `BUNDLE_ROOT` is `sys._MEIPASS` -- fixes the classic
+  "my config.json disappeared" bug where a frozen build would write
+  state into PyInstaller's cleaned-up-on-exit temp dir.
+- `cmd_setup` now reads the example config from `BUNDLE_ROOT` first,
+  then falls back to `ROOT` for dev trees -- so a fresh exe on an empty
+  folder still gets a sensible `config.json`.
+- `INSTALL.md` — three install paths (prebuilt exe / source / build
+  your own), with upgrade and uninstall notes. Honest about the
+  trade-offs of each.
+- `.gitignore`: added `build/` and `dist/` so nobody accidentally
+  commits a 13 MB binary.
+
+End-to-end smoke verified locally on Linux: 13 MB standalone exe,
+`--version`, `status`, `--dry-run create`, `setup`, `triage` all work
+exactly like the source version. 11 new unit tests in
+`test_frozen_build.py` cover every combination of `sys.frozen` /
+`WICKEDVMSANDBOX_WORKDIR` / `sys._MEIPASS` plus a sanity check on
+`lab.spec`.
+
+**Release howto (for maintainers):** bump `__version__` in `lab.py` and
+the top-of-CHANGELOG header, commit, `git tag v1.3.0 && git push --tags`.
+The release workflow handles the rest.
+
 ### Shared HTML design system + triage HTML + verdict surfacing
 
 Big UI pass. One design language across every HTML report sandbox-lab
