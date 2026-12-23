@@ -1,0 +1,108 @@
+#compdef lab.py
+
+# sandbox-lab zsh completion
+#
+# Install one of these ways:
+#   1. Interactive (this shell only):
+#        fpath=(scripts $fpath); autoload -U _lab.py; compinit
+#   2. All shells (user):
+#        mkdir -p ~/.zsh/completions
+#        cp scripts/sandbox-lab.zsh-completion ~/.zsh/completions/_lab.py
+#        # Add to ~/.zshrc if not already:  fpath=(~/.zsh/completions $fpath)
+#   3. System-wide (root):
+#        sudo cp scripts/sandbox-lab.zsh-completion /usr/share/zsh/site-functions/_lab.py
+#
+# Tab-complete after `python3 lab.py <TAB>` or `./lab.py <TAB>`.
+
+_sandbox_lab_commands() {
+    local -a commands
+    commands=(
+        'doctor:check VBoxManage/setup and scanner presence'
+        'setup:guided first-run wizard (config.json, optional VT key)'
+        'menu:interactive categorized menu'
+        'status:one-screen dashboard of the lab state'
+        'dashboard:render a browser-viewable HTML status dashboard'
+        'list:list this lab'"'"'s VMs'
+        'create:linked-clone a clean base snapshot'
+        'base-images:list named base images'
+        'start:start a VM'
+        'stop:stop a VM'
+        'snapshot:take a snapshot'
+        'restore:restore a snapshot'
+        'destroy:permanently delete a VM'
+        'report:show a VM'"'"'s info'
+        'gc:list (and optionally destroy) stale lab VMs'
+        'panic:break-glass: force-poweroff every lab VM'
+        'watch:poll a VM; --auto-panic powers it off on stuck state'
+        'harden:spoof common VirtualBox fingerprints on a stopped VM'
+        'vrde:toggle built-in RDP on a stopped VM'
+        'memdump:dump a running VM'"'"'s RAM for Volatility'
+        'network-profiles:list network egress profiles and their risk'
+        'capture-start:start a NIC packet capture (pcap)'
+        'capture-stop:stop an active NIC capture'
+        'inetsim:start/stop/check the INetSim fake-internet VM over SSH'
+        'benchmark:time snapshot/restore/start/stop against a VM'
+        'verify-isolation:report each VM'"'"'s data-channel/network posture'
+        'hash:SHA-256 a submitted file without executing it'
+        'quarantine:pull a suspicious file out of circulation'
+        'triage:read-only static triage of a submitted file'
+        'check:malicious-findings verdict report (no VM, never executes)'
+        'run:whole sandbox session: check, clone, attach, capture, restore'
+        'carve:carve embedded/decoded payloads from a file'
+        'stage-iso:build a read-only ISO9660 image of a file in staging/'
+        'attach-iso:attach a staged read-only ISO to a VM'
+        'transfer-in:consent-gated host-to-VM file transfer'
+        'pcap-summary:summarize a classic .pcap (flows/DNS/HTTP/SNI)'
+        'canary:harmless end-to-end smoke test of the evidence pipeline'
+        'evidence-status:show evidence run count, total size, and quota'
+        'layers:grade the isolation layers of a VM'
+        'tripwire:L1 warn / L2 contain / L3 self-destruct a VM'
+        'tools:show available scanner/analysis tools'
+        'guide:open the USER_GUIDE'
+        'pc:normal-PC mode (persistent, full-clone driver VM)'
+        'history:search past report bundles'
+        'memscan:scan memory for indicators'
+        'sinkhole:mini fake-internet sinkhole'
+        'panel:localhost web control panel'
+        'tune:apply CPU/RAM presets, host sizing hints'
+        'audit:show recent audit-log entries'
+        'cape-submit:submit a file to a dedicated CAPEv2 host'
+        'cape-submit-url:submit a URL to a dedicated CAPEv2 host'
+        'cape-status:check a CAPE task'"'"'s status'
+        'cape-report:fetch a CAPE task'"'"'s JSON report'
+        'cape-list:list local CAPE task records'
+        'cape-summary:summarize an already-fetched CAPE report'
+        'mcp-server:run as an MCP stdio server for Claude Desktop/Code'
+    )
+    _describe -t commands 'sandbox-lab command' commands
+}
+
+_sandbox_lab() {
+    local context state line
+    _arguments -C \
+        '(--config)--config[path to config.json]:config file:_files' \
+        '(--dry-run)--dry-run[do not run, just show what would happen]' \
+        '(--no-color)--no-color[disable ANSI colors]' \
+        '(--version)--version[print version]' \
+        '(-h --help)'{-h,--help}'[show help]' \
+        '1: :_sandbox_lab_commands' \
+        '*::subcommand args:->subcmd'
+
+    case $state in
+        subcmd)
+            case "$words[1]" in
+                triage|check|hash|quarantine|stage-iso|transfer-in|pcap-summary|run|carve)
+                    _files
+                    ;;
+                dashboard)
+                    _arguments '--out[output path]:path:_files' '--open[open in browser]'
+                    ;;
+                setup)
+                    _arguments '--vt-key[VirusTotal API key]:key:' '--yes[non-interactive]'
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+_sandbox_lab "$@"

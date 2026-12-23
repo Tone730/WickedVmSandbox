@@ -1,0 +1,110 @@
+# sandbox-lab PowerShell completion
+#
+# Install one of these ways:
+#   1. This session only:      . scripts\sandbox-lab.ps1-completion
+#   2. Every new PowerShell:   Add-Content $PROFILE ". $PWD\scripts\sandbox-lab.ps1-completion"
+#      (check the path first with:  $PROFILE  -- and create the file/dir if missing)
+#
+# Then tab-complete after `.\lab.ps1 <TAB>` or `python lab.py <TAB>` in PowerShell.
+#
+# Completes the sandbox-lab lab.ps1 wrapper (and `python lab.py` / `py lab.py`
+# invocations) with the exact subcommand list from lab.py. Not exhaustive on
+# flags -- a usability nudge, not a strict spec.
+
+$script:SandboxLabCommands = @(
+    'doctor', 'setup', 'menu', 'status', 'dashboard', 'list',
+    'create', 'base-images', 'start', 'stop', 'snapshot', 'restore',
+    'destroy', 'report', 'gc', 'panic', 'watch', 'harden', 'vrde',
+    'memdump', 'network-profiles', 'capture-start', 'capture-stop',
+    'inetsim', 'benchmark', 'verify-isolation', 'hash', 'quarantine',
+    'triage', 'check', 'run', 'stage-iso', 'attach-iso', 'transfer-in',
+    'pcap-summary', 'canary', 'evidence-status', 'layers', 'tripwire',
+    'tools', 'guide', 'pc', 'history', 'memscan', 'sinkhole', 'panel',
+    'tune', 'audit', 'cape-submit', 'cape-submit-url', 'cape-status',
+    'cape-report', 'cape-list', 'cape-summary', 'mcp-server'
+)
+
+$script:SandboxLabGlobalFlags = @(
+    '--config', '--dry-run', '--no-color', '--version', '--help'
+)
+
+# Per-subcommand flag hints. Keep in sync with lab.py when a release adds
+# flags; the help text always shows the current truth, this is just quick
+# tab-completion.
+$script:SandboxLabFlags = @{
+    'create'       = @('--base-vm', '--snapshot', '--os', '--network', '--cpus', '--memory', '--purpose', '--no-register')
+    'harden'       = @('--mac', '--paravirt')
+    'triage'       = @('--yara-rules', '--vt-lookup', '--mb-lookup', '--clamav')
+    'check'        = @('--yara-rules', '--vt-lookup', '--mb-lookup', '--no-clamav', '--no-vt-lookup', '--no-cache', '--out', '--folder', '--carve')
+    'run'          = @('--name', '--os', '--network', '--headless', '--timeout', '--keep-vm', '--destroy', '--no-capture', '--no-clamav', '--no-vt-lookup', '--mb-lookup', '--yara-rules', '--out', '--carve')
+    'cape-summary' = @('--html', '--export-iocs', '--notify')
+    'dashboard'    = @('--out', '--open')
+    'transfer-in'  = @('--name', '--staging-dir', '--yes', '--notify')
+    'watch'        = @('--interval', '--auto-panic', '--max-checks')
+    'setup'        = @('--vt-key', '--yes')
+    'mcp-server'   = @('--allow-actions')
+    'gc'           = @('--yes', '--days')
+    'panic'        = @('--yes')
+    'audit'        = @('--limit')
+    'pcap-summary' = @('--json')
+    'tripwire'     = @('--vm', '--level', '--confirm')
+}
+
+$sandboxLabCompleter = {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    # Tokens the user has typed so far (strip the command name itself).
+    $tokens = @()
+    for ($i = 0; $i -lt $commandAst.CommandElements.Count; $i++) {
+        $elem = $commandAst.CommandElements[$i]
+        if ($i -eq 0) { continue }  # skip the command itself
+        # Handle `python lab.py ...` / `py lab.py ...` forms
+        $text = $elem.ToString()
+        if ($i -eq 1 -and ($text -eq 'lab.py' -or $text -eq '.\lab.py')) { continue }
+        $tokens += $text
+    }
+
+    # Find the first non-flag token: that's the subcommand.
+    $sub = $null
+    $skipNext = $false
+    foreach ($tok in $tokens) {
+        if ($skipNext) { $skipNext = $false; continue }
+        if ($tok -in '--config', '--out', '--staging-dir', '--yara-rules', '--vt-key') {
+            $skipNext = $true
+            continue
+        }
+        if ($tok.StartsWith('-')) { continue }
+        $sub = $tok; break
+    }
+
+    # Still picking the subcommand.
+    if (-not $sub -or $sub -eq $wordToComplete) {
+        if ($wordToComplete.StartsWith('-')) {
+            return $script:SandboxLabGlobalFlags |
+                Where-Object { $_ -like "$wordToComplete*" } |
+                ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_) }
+        }
+        return $script:SandboxLabCommands |
+            Where-Object { $_ -like "$wordToComplete*" } |
+            ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'Command', $_) }
+    }
+
+    # Flag completion within a subcommand.
+    if ($wordToComplete.StartsWith('-')) {
+        $subFlags = $script:SandboxLabFlags[$sub]
+        if (-not $subFlags) { $subFlags = @() }
+        $all = $subFlags + $script:SandboxLabGlobalFlags + @('--help')
+        return $all |
+            Select-Object -Unique |
+            Where-Object { $_ -like "$wordToComplete*" } |
+            ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_) }
+    }
+
+    # Otherwise let PowerShell's default (file) completion take over.
+    return @()
+}
+
+# Register for the three ways people invoke this project.
+Register-ArgumentCompleter -CommandName 'lab.ps1' -ScriptBlock $sandboxLabCompleter
+Register-ArgumentCompleter -CommandName '.\lab.ps1' -ScriptBlock $sandboxLabCompleter
+Register-ArgumentCompleter -Native -CommandName 'lab.py' -ScriptBlock $sandboxLabCompleter

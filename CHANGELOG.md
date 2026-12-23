@@ -1,10 +1,34 @@
 # Changelog
 
-## Unreleased — community-health files, dev docs, badges, gap fill
+## Unreleased
 
-Pure plumbing-and-polish pass. No code behavior changes, no new
-subcommands. Fills the gaps that made the repo feel "mostly ready"
-instead of "actually ready."
+Combined polish pass across four tracks (merged in #7, #5, #6, #8).
+
+### Visual polish & usability
+
+- `yara_rules/` — a bundled starter YARA ruleset (packer section names,
+  common PowerShell/mshta/regsvr32 launch patterns, classic VBA
+  auto-execute red flags). `triage` and `check` now auto-discover it
+  when `--yara-rules` isn't given, so a fresh clone with `yara`
+  installed already does something useful. Explicit `--yara-rules PATH`
+  still wins. 21 rules across 3 files, none of which contain payloads.
+- Dashboard: new 24-hour activity-volume sparkline above the timeline —
+  zero-dependency inline SVG, scales to the container width, renders
+  nothing when the window is quiet (so an empty lab doesn't get a flat
+  zero bar). Hover a bar for its hour-ago count. All existing dashboard
+  tests pass unchanged.
+- `scripts/sandbox-lab.bash-completion`, `scripts/sandbox-lab.zsh-completion`,
+  `scripts/sandbox-lab.ps1-completion` — static tab-completion for every
+  subcommand and the most-used flags. A test in the suite flags drift
+  if a subcommand is added/removed without the completions getting
+  updated.
+- Fixed: `test_loopback_allowed` in `test_web_panel.py` now skips the
+  `::1` subtest when the host OS/network stack has no IPv6 (some
+  container sandboxes, some CI runners) instead of crashing with
+  `[Errno 97] Address family not supported by protocol`. Same approach
+  CPython's own `test_socketserver.py` takes.
+
+### Community-health files
 
 - `CONTRIBUTING.md` — project ground rules (stdlib-only runtime,
   no auto-execute, no auto-exfil), dev setup, how to run the test
@@ -14,17 +38,11 @@ instead of "actually ready."
 - `requirements-dev.txt` — optional dev deps (`pyinstaller`,
   `yara-python`), with explicit notes that the runtime code
   imports neither.
-- `.github/ISSUE_TEMPLATE/bug_report.yml` — structured bug report
-  form: version, install mode, OS, Python, repro steps, error
-  output, config shape (with explicit "don't paste your API keys").
-- `.github/ISSUE_TEMPLATE/feature_request.yml` — feature form that
-  states the project's hard constraints up front so a dead-on-arrival
-  request can be redirected before it's written.
-- `.github/ISSUE_TEMPLATE/config.yml` — disables blank issues and
-  points vulnerability reports at the private channel described in
-  SECURITY.md.
+- `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml` —
+  structured bug and feature forms, blank issues disabled, security
+  reports routed to SECURITY.md.
 - `.github/PULL_REQUEST_TEMPLATE.md` — summary / what / why / test
-  plan / checklist. Short enough that it's not annoying to fill in.
+  plan / checklist.
 - `SECURITY.md`: added a "Reporting a vulnerability in sandbox-lab
   itself" section with the private disclosure process (GitHub private
   advisory + email), in-scope / out-of-scope lists, and a 7-day
@@ -34,11 +52,6 @@ instead of "actually ready."
 - Menu: `memscan` was listed as a subcommand but missing from the
   interactive `menu` -- added under "Network, capture & hardening"
   next to `memdump`.
-
-Test suite unchanged at 665 passing (plus the pre-existing IPv6 crash
-that PR #5 fixes). This pass adds no new tests because nothing added
-here is executable code worth asserting against -- these are docs,
-templates, and metadata files.
 
 ## 1.2.0 — 2026-12-19
 

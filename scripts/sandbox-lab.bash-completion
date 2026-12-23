@@ -1,0 +1,138 @@
+# sandbox-lab bash completion
+#
+# Install one of these ways:
+#   1. Interactive (this shell only):  source scripts/sandbox-lab.bash-completion
+#   2. All shells (user):              mkdir -p ~/.local/share/bash-completion/completions
+#                                      cp scripts/sandbox-lab.bash-completion \
+#                                        ~/.local/share/bash-completion/completions/lab.py
+#   3. System-wide (root):             sudo cp scripts/sandbox-lab.bash-completion \
+#                                        /etc/bash_completion.d/sandbox-lab
+#
+# Then tab-complete after `python3 lab.py <TAB>` or `./lab.py <TAB>`.
+#
+# This completion is deliberately static -- it's generated from the exact
+# subcommand list in lab.py's `build_parser()` and refreshed when a release
+# adds/removes a command. It never shells out to `lab.py --help` (which
+# would be slow and could miss when someone's config is broken), and
+# therefore does not complete dynamic things like VM names or file paths
+# beyond bash's defaults.
+
+_sandbox_lab_complete() {
+    local cur prev words cword
+    _init_completion 2>/dev/null || {
+        # _init_completion comes from bash-completion; fall back if missing
+        COMPREPLY=()
+        cur="${COMP_WORDS[COMP_CWORD]}"
+        prev="${COMP_WORDS[COMP_CWORD-1]}"
+        words=("${COMP_WORDS[@]}")
+        cword=$COMP_CWORD
+    }
+
+    # Top-level commands (keep in sync with lab.py's subparser list).
+    local commands="doctor list create base-images network-profiles \
+        capture-start capture-stop harden vrde memdump panic inetsim \
+        benchmark gc watch start stop restore snapshot destroy report \
+        attach-iso hash quarantine stage-iso transfer-in canary \
+        evidence-status verify-isolation cape-submit cape-submit-url \
+        cape-status cape-report cape-list cape-summary triage check \
+        pcap-summary run layers tripwire tools guide pc history memscan \
+        sinkhole panel tune audit setup mcp-server status menu dashboard"
+
+    local global_flags="--config --dry-run --no-color --version --help"
+
+    # Find the subcommand (first non-flag word after lab.py).
+    local sub="" i
+    for (( i=1; i<cword; i++ )); do
+        case "${words[i]}" in
+            --config|--out|--name|--os|--network|--yara-rules|--mac|--paravirt|--notify)
+                (( i++ ))  # skip its value
+                ;;
+            --*|-*) : ;;
+            *) sub="${words[i]}"; break ;;
+        esac
+    done
+
+    # Complete the subcommand itself.
+    if [[ -z "$sub" ]]; then
+        if [[ "$cur" == --* ]]; then
+            COMPREPLY=( $(compgen -W "$global_flags" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        fi
+        return
+    fi
+
+    # Per-subcommand flag hints -- intentionally not exhaustive; this is
+    # a usability nudge, not a strict spec. --help always works.
+    local flags=""
+    case "$sub" in
+        create)
+            flags="--base-vm --snapshot --os --name --network --cpus --memory --purpose --no-register"
+            ;;
+        harden)
+            flags="--mac --paravirt"
+            ;;
+        triage|check)
+            flags="--yara-rules --vt-lookup --mb-lookup --clamav --no-clamav --no-vt-lookup --no-cache --out --folder --carve"
+            ;;
+        run)
+            flags="--name --os --network --headless --timeout --keep-vm --destroy --no-capture --no-clamav --no-vt-lookup --mb-lookup --yara-rules --out --carve"
+            ;;
+        cape-submit|cape-submit-url)
+            flags="--note --timeout --package --machine"
+            ;;
+        cape-summary)
+            flags="--html --export-iocs --notify"
+            ;;
+        dashboard)
+            flags="--out --open"
+            ;;
+        transfer-in)
+            flags="--name --staging-dir --yes --notify"
+            ;;
+        watch)
+            flags="--interval --auto-panic --max-checks"
+            ;;
+        setup)
+            flags="--vt-key --yes"
+            ;;
+        mcp-server)
+            flags="--allow-actions"
+            ;;
+        gc|destroy|panic)
+            flags="--yes --days"
+            ;;
+        audit)
+            flags="--limit"
+            ;;
+        pcap-summary)
+            flags="--json"
+            ;;
+        tripwire)
+            flags="--vm --level --confirm"
+            ;;
+    esac
+
+    if [[ "$cur" == --* && -n "$flags" ]]; then
+        COMPREPLY=( $(compgen -W "$flags $global_flags --help" -- "$cur") )
+        return
+    fi
+
+    # For file-path-taking arguments, let bash's default file completion run.
+    case "$prev" in
+        --config|--out|--staging-dir|--yara-rules)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return
+            ;;
+    esac
+
+    case "$sub" in
+        triage|check|hash|quarantine|stage-iso|transfer-in|pcap-summary|run|carve)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return
+            ;;
+    esac
+}
+
+complete -F _sandbox_lab_complete lab.py
+complete -F _sandbox_lab_complete ./lab.py
