@@ -80,3 +80,57 @@ the disposable VM). Their verdicts are `malicious` / `suspicious` /
 `no_findings` / `unknown` — never "safe". `no_findings` means nothing
 examined flagged the file; per the rules above, that is not proof of
 safety and not a reason to copy the file back into everyday use.
+
+## Reporting a vulnerability in sandbox-lab itself
+
+**Please do not open a public GitHub issue for vulnerability reports.**
+Use one of these private channels instead:
+
+- **GitHub private advisory** (preferred): on the repo page, go to
+  Security → "Report a vulnerability." Only the maintainer sees it;
+  the report is private until fixed and disclosed.
+- **Email**: the address on the maintainer's GitHub profile.
+
+Please include:
+
+1. The affected version (`lab.py --version` or the filename of the exe
+   you downloaded).
+2. A minimal reproduction — ideally with `--dry-run` if applicable, so
+   the maintainer can see what the code would do without running it.
+3. The impact as you understand it (local information disclosure,
+   privilege escalation, guest-to-host crossing, etc.).
+4. A proposed fix if you have one — not required.
+
+### What counts as a vulnerability here
+
+In scope:
+
+- Any path by which a sample inside a disposable lab VM could reach
+  the host or the host's network beyond what SECURITY.md documents.
+- Any path by which a user's config secrets (`vt_api_key`,
+  `mb_auth_key`, `notify_webhook_url`, CAPE API key) could leak into
+  the audit log, a report bundle, console output, or a network
+  request to anywhere other than the configured endpoint.
+- Any path by which `lab.py`'s destructive commands (`destroy`,
+  `panic`, `tripwire`, `gc`) could be triggered against a VM outside
+  the configured prefix, or against a `PC-` VM from lab mode.
+- Any MCP-server action tool that can be invoked to do something
+  destructive without `--allow-actions` having been passed.
+
+Out of scope:
+
+- "I ran malware in the sandbox and it did malware things in the
+  guest." That's the sandbox working as intended — the guest is
+  disposable.
+- Bugs in VirtualBox itself. Report those to Oracle.
+- Weaknesses in the `check` verdict's score thresholds
+  (`"no_findings"` not being proof of safety is documented behavior,
+  not a bug).
+
+### Expectations
+
+- Confirmation of receipt within 7 days.
+- A fix (or a decision not to fix with reasoning) within 60 days
+  for in-scope issues of medium severity or higher.
+- Credit in the CHANGELOG under your preferred name/handle, unless
+  you'd rather stay anonymous.

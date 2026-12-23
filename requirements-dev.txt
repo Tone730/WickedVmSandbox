@@ -1,0 +1,22 @@
+# Optional development dependencies for WickedVmSandbox.
+#
+# The RUNTIME code (lab.py and its modules) is pure Python stdlib and
+# needs nothing from this file. These packages are only needed if you
+# are:
+#
+#   - Building the standalone executable yourself
+#     (./scripts/build-exe.sh or scripts\build-exe.ps1)
+#   - Running the YARA-rule compile smoke tests locally
+#
+# None of this is required to run the project, just to work on it.
+
+# PyInstaller: packages Python + the project into a single executable.
+# Only used at build time; the runtime code never imports it.
+# Pinned to a floor that's current on PyPI as of this release.
+pyinstaller>=6.0
+
+# yara-python: compiles the bundled YARA rules in test_yara_rules_bundle.py
+# (that test is optional -- it's gated behind a shutil.which("yara") check).
+# The project itself runs YARA via the `yara` CLI at runtime, not this
+# binding.
+yara-python>=4.3
