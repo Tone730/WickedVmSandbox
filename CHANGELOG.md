@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased — community-health files, dev docs, badges, gap fill
+
+Pure plumbing-and-polish pass. No code behavior changes, no new
+subcommands. Fills the gaps that made the repo feel "mostly ready"
+instead of "actually ready."
+
+- `CONTRIBUTING.md` — project ground rules (stdlib-only runtime,
+  no auto-execute, no auto-exfil), dev setup, how to run the test
+  suite (`python3 -I -m unittest discover -s tests`), a full
+  "adding a subcommand" checklist, and the Python-3.10 gotchas
+  (no backslashes in f-string expressions, etc) that CI enforces.
+- `requirements-dev.txt` — optional dev deps (`pyinstaller`,
+  `yara-python`), with explicit notes that the runtime code
+  imports neither.
+- `.github/ISSUE_TEMPLATE/bug_report.yml` — structured bug report
+  form: version, install mode, OS, Python, repro steps, error
+  output, config shape (with explicit "don't paste your API keys").
+- `.github/ISSUE_TEMPLATE/feature_request.yml` — feature form that
+  states the project's hard constraints up front so a dead-on-arrival
+  request can be redirected before it's written.
+- `.github/ISSUE_TEMPLATE/config.yml` — disables blank issues and
+  points vulnerability reports at the private channel described in
+  SECURITY.md.
+- `.github/PULL_REQUEST_TEMPLATE.md` — summary / what / why / test
+  plan / checklist. Short enough that it's not annoying to fill in.
+- `SECURITY.md`: added a "Reporting a vulnerability in sandbox-lab
+  itself" section with the private disclosure process (GitHub private
+  advisory + email), in-scope / out-of-scope lists, and a 7-day
+  ack + 60-day fix expectation.
+- `README.md`: 5 status badges (CI, Python version floor, platforms,
+  MIT license, "0 runtime deps") at the top of the page.
+- Menu: `memscan` was listed as a subcommand but missing from the
+  interactive `menu` -- added under "Network, capture & hardening"
+  next to `memdump`.
+
+Test suite unchanged at 665 passing (plus the pre-existing IPv6 crash
+that PR #5 fixes). This pass adds no new tests because nothing added
+here is executable code worth asserting against -- these are docs,
+templates, and metadata files.
+
 ## 1.2.0 — 2026-12-19
 
 Layered detection + protection, tripwire containment, normal-PC mode.

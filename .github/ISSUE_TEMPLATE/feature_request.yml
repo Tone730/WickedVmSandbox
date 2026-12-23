@@ -1,0 +1,71 @@
+name: Feature request
+description: A new capability, subcommand, or integration you'd like
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project has some hard constraints that make certain kinds
+        of feature-request a non-starter. Before filing, please skim:
+
+        - **Runtime stays dependency-free** (stdlib only). New Python
+          dependencies are a hard no for the runtime code -- build-time
+          or test-time deps are fine.
+        - **Nothing executes a sample without an explicit flag.** New
+          auto-execute code paths won't land.
+        - **Nothing sends file bytes without the user saying to.** Hash
+          lookups are fine; opt-in file uploads are fine; auto-upload
+          is a hard no.
+
+        If your request bumps into one of those, call that out below
+        with how you'd handle it -- a clear path through makes a
+        discussion easier than a flat "no."
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The underlying workflow, not the proposed solution.
+        ("I want to triage a whole folder of samples at once" is more
+        useful than "add a --folder flag to triage".)
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed solution
+      description: Rough shape of the fix. CLI surface, config keys,
+        new file layout. Doesn't have to be complete.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you've considered
+      description: Things you tried that didn't work, or other ways
+        this could be solved.
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      multiple: false
+      options:
+        - A new CLI subcommand
+        - A new flag on an existing subcommand
+        - A new config.json key
+        - A new scanner / integration
+        - A UI polish item
+        - Documentation
+        - Something else
+
+  - type: checkboxes
+    id: willing_to_help
+    attributes:
+      label: Willing to help build it?
+      description: "Not a requirement -- just helpful to know."
+      options:
+        - label: I'd be willing to open a PR for this
+        - label: I'd be willing to test a PR someone else opens

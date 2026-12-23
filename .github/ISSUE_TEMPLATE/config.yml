@@ -1,0 +1,13 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How-to-use question
+    url: https://github.com/Tone730/WickedVmSandbox/discussions
+    about: >
+      Not sure how to do something with the tool? Check the README and
+      docs/USER_GUIDE.md first, then open a GitHub Discussion rather
+      than an issue. Issues are for bug reports and feature requests.
+  - name: Security vulnerability
+    url: https://github.com/Tone730/WickedVmSandbox/blob/main/SECURITY.md
+    about: >
+      Security issues DO NOT belong in a public issue. See SECURITY.md
+      for the private disclosure process.

@@ -3819,6 +3819,7 @@ def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
             ("harden", "Spoof common VirtualBox fingerprints on a (stopped) VM", ["name"]),
             ("vrde", "Toggle RDP (remote desktop) on/off for a stopped VM", ["name", "state"]),
             ("memdump", "Dump a running VM's RAM for Volatility analysis", ["name"]),
+            ("memscan", "Scan a running VM's RAM for malware strings / rules", ["name"]),
             ("inetsim", "Start/stop/check the INetSim fake-internet VM over SSH", ["action"]),
             ("benchmark", "Time snapshot/restore/start/stop against a VM (perf gate)", ["name"]),
         ]),

@@ -1,0 +1,100 @@
+name: Bug report
+description: Something broke, reports wrong, or behaves unexpectedly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file this. A few things that make
+        bugs **massively** easier to fix:
+
+        - **Please don't file security issues here.** See
+          [SECURITY.md](../SECURITY.md) for the private disclosure
+          process.
+        - If this is a how-to-use question rather than a bug, open an
+          issue with the `question` label instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `lab.py --version` (or `lab.exe --version`).
+      placeholder: "WickedVmSandbox 1.2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: How are you running it?
+      options:
+        - Source checkout (python lab.py)
+        - Standalone exe (lab.exe / dist/lab)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Windows build / Linux distro / macOS version.
+      placeholder: "Windows 11 23H2 / Ubuntu 22.04 / macOS 14.5"
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      description: "Output of `python --version` (N/A if using the exe)."
+      placeholder: "Python 3.12.3"
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you got.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, in order. Include `--dry-run`
+        variants if applicable -- they're safe to paste.
+      render: shell
+      placeholder: |
+        python lab.py setup
+        python lab.py doctor
+        python lab.py triage /path/to/file --vt-lookup
+    validations:
+      required: true
+
+  - type: textarea
+    id: error_output
+    attributes:
+      label: Error output / stack trace
+      description: Full output, not just the last line. Scrub any API
+        keys or hostnames you don't want public.
+      render: shell
+
+  - type: textarea
+    id: config_relevant
+    attributes:
+      label: Relevant bits of config.json
+      description: Scanner keys, custom VBoxManage path, etc. Leave the
+        `vt_api_key` / `mb_auth_key` values out -- just say
+        "configured" / "not configured".
+      render: json
+
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for this problem
+          required: true
+        - label: I'm not reporting a security vulnerability (those go to SECURITY.md)
+          required: true
