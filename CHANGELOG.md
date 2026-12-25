@@ -1,8 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — 2026-12-25
 
+First tagged release with prebuilt standalone binaries attached
+(Windows / Linux / macOS, via the GitHub Actions release pipeline).
 Combined polish pass across four tracks (merged in #7, #5, #6, #8).
+
+**Install:**
+- **Prebuilt exe** (no Python needed) — download `lab.exe` /
+  `lab-linux-x86_64` / `lab-macos-arm64` from the release attachments
+  on this page; `./lab setup`; done. Full walkthrough in
+  [INSTALL.md](INSTALL.md).
+- **From source** — `git clone` + `python3 lab.py setup`.
 
 ### Standalone exe + automated release pipeline
 

@@ -8,6 +8,11 @@
 
 A small, dependency-free controller for disposable VirtualBox VMs, plus a research-backed path to a dedicated CAPEv2 + KVM malware-analysis host.
 
+| `lab.py dashboard` | `lab.py triage --html --all-scanners` |
+|:---:|:---:|
+| ![sandbox-lab dashboard](docs/screenshots/dashboard.png) | ![sandbox-lab triage report](docs/screenshots/triage-report.png) |
+| Live lab state at a glance — VMs + running / flagged counters, evidence-store usage, scanner coverage, 24-hour activity sparkline, and per-VM isolation posture with concerns inline. | Static-triage report with a combined 0-100 severity score, three scanner cards (ClamAV, VirusTotal, abuse.ch MalwareBazaar), YARA matches, PE section table, and embedded IOCs. |
+
 > **Read [SECURITY.md](SECURITY.md) before running a sample.** The local controller is for ordinary application testing, not a guarantee that hostile software cannot escape. Known/high-risk malware belongs on separate physical analysis hardware.
 
 **Fastest path — download the standalone exe.** No Python install needed:
@@ -16,7 +21,7 @@ for `lab.exe` (Windows) / `lab-linux-x86_64` / `lab-macos-arm64`. Drop it in
 a folder, `lab.exe setup`, and you're running. Full install walkthrough in
 [INSTALL.md](INSTALL.md).
 
-**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.2.0 (`lab.py --version`), 55 subcommands.
+**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.3.0 (`lab.py --version`), 55 subcommands.
 
 ## Test a file: `check` first, then `run`
 
