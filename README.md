@@ -6,7 +6,21 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![no runtime deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen)](#)
 
-A small, dependency-free controller for disposable VirtualBox VMs, plus a research-backed path to a dedicated CAPEv2 + KVM malware-analysis host.
+A small, dependency-free controller for disposable **real** VirtualBox VMs
+(actual Windows / Linux desktops you can log into — see
+[docs/HOW_IT_RUNS_VMS.md](docs/HOW_IT_RUNS_VMS.md) for the end-to-end
+walkthrough), plus a research-backed path to a dedicated CAPEv2 + KVM
+malware-analysis host.
+
+> **"Does this actually run VMs or is it just pretty pages?"** It runs
+> real Oracle VirtualBox VMs. `lab.py` is the controller; every
+> `create`/`start`/`stop`/`snapshot`/`destroy` is a real `VBoxManage`
+> subprocess call. When a VM is running you're looking at a real
+> Windows 11 desktop (or whatever OS you built the base from) inside
+> VirtualBox's own window. The screenshots below are the
+> controller's **status UI**, not the VM itself. Full architecture
+> diagram and commands-under-the-hood in
+> [docs/HOW_IT_RUNS_VMS.md](docs/HOW_IT_RUNS_VMS.md).
 
 | `lab.py dashboard` | `lab.py triage --html --all-scanners` |
 |:---:|:---:|
