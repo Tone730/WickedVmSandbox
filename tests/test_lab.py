@@ -2985,6 +2985,30 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.action, "create")
         self.assertEqual(args.ip, "192.168.56.1")
 
+    def test_profile_list_parses(self):
+        args = self.parser.parse_args(["profile", "list"])
+        self.assertEqual(args.command, "profile")
+        self.assertEqual(args.action, "list")
+
+    def test_profile_save_parses(self):
+        args = self.parser.parse_args([
+            "profile", "save", "fast",
+            "--description", "quick analysis",
+            "--args", "--cpus 2 --memory-mb 4096",
+        ])
+        self.assertEqual(args.action, "save")
+        self.assertEqual(args.name, "fast")
+        self.assertEqual(args.description, "quick analysis")
+        self.assertEqual(args.args_str, "--cpus 2 --memory-mb 4096")
+
+    def test_profile_use_parses(self):
+        args = self.parser.parse_args([
+            "profile", "use", "fast", "--args", "--memory-mb 8192",
+        ])
+        self.assertEqual(args.action, "use")
+        self.assertEqual(args.name, "fast")
+        self.assertEqual(args.args_str, "--memory-mb 8192")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,7 @@ _sandbox_lab_commands() {
         'win11-preset:one-shot Windows 11 platform stack (EFI+ICH9+TPM+SecureBoot)'
         'clone-full:full clone of a VM (independent disks; source can be deleted)'
         'hostonly:host-only network interface (create/remove/list)'
+        'profile:named argument presets (save/use/list/show/delete)'
         'network-profiles:list network egress profiles and their risk'
         'capture-start:start a NIC packet capture (pcap)'
         'capture-stop:stop an active NIC capture'

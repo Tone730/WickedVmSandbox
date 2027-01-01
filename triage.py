@@ -589,6 +589,166 @@ def parse_macho_overview(data: bytes) -> dict | None:
         return {"parse_error": f"Mach-O header parse failed: {exc}"}
 
 
+_SCRIPT_EXTS: dict[str, str] = {
+    ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".js": "javascript", ".jse": "javascript",
+    ".vbs": "vbscript", ".vbe": "vbscript",
+    ".py": "python", ".pyw": "python",
+    ".sh": "bash", ".bash": "bash",
+    ".bat": "batch", ".cmd": "batch",
+    ".hta": "hta",
+    ".wsf": "wsh", ".wsh": "wsh",
+}
+
+# Patterns that strongly suggest a script is obfuscated or loader-like.
+# These are deliberately broad (one hit doesn't prove malice, but a
+# handful together is a lot more suspicious than a plain script).
+_SCRIPT_OBFUSCATION_PATTERNS: list[tuple[str, bytes, str]] = [
+    # (language subset, regex bytes, human label)
+    ("powershell", rb"(?i)frombase64string\s*\(", "base64 decode"),
+    ("powershell", rb"(?i)-encodedcommand\b", "EncodedCommand"),
+    ("powershell", rb"(?i)invoke-expression\b|\biex\b", "Invoke-Expression"),
+    ("powershell", rb"(?i)downloadstring\s*\(", "WebClient.DownloadString"),
+    ("powershell", rb"(?i)add-type\s+-assemblyname", "Add-Type reflection"),
+    ("powershell", rb"(?i)\[convert\]::frombase64string", "[Convert]::FromBase64String"),
+    ("powershell", rb"(?i)gzipstream|deflatestream", "gzip/deflate inline decompression"),
+    ("powershell", rb"-join\s*\(", "character-array join (possible string obfuscation)"),
+    ("powershell", rb"-bxor\s+", "byte XOR (possible string obfuscation)"),
+    ("javascript", rb"(?i)eval\s*\(", "eval()"),
+    ("javascript", rb"(?i)unescape\s*\(", "unescape()"),
+    ("javascript", rb"(?i)atob\s*\(", "atob() base64 decode"),
+    ("javascript", rb"(?i)fromcharcode\s*\(", "String.fromCharCode"),
+    ("javascript", rb"(?i)document\s*\.\s*write\s*\(", "document.write (loader pattern)"),
+    ("javascript", rb"(?i)activexobject\s*\(", "ActiveXObject (WSH/VBS bridge)"),
+    ("vbscript", rb"(?i)createobject\s*\(", "CreateObject (COM)"),
+    ("vbscript", rb"(?i)wscript\.shell", "WScript.Shell"),
+    ("vbscript", rb"(?i)\bchrw?\s*\(", "Chr()/ChrW() (possible string obfuscation)"),
+    ("python", rb"(?i)\bexec\s*\(|\beval\s*\(", "exec()/eval()"),
+    ("python", rb"(?i)base64\s*\.\s*b64decode\s*\(", "base64.b64decode"),
+    ("python", rb"(?i)compile\s*\(", "compile()"),
+    ("python", rb"(?i)marshal\s*\.\s*loads\s*\(", "marshal.loads (compiled code loader)"),
+    ("python", rb"(?i)__import__\s*\(", "__import__() (dynamic import)"),
+    ("bash", rb"\bbase64\s+-d\b|\bbase64\s+--decode\b", "base64 -d"),
+    ("bash", rb"\beval\s+\"?\$", "eval of variable"),
+    ("bash", rb"curl\s+[^\s|;]+\s*\|\s*(ba)?sh\b", "curl | sh"),
+    ("bash", rb"wget\s+[^\s|;]+\s*-O-?\s*\|\s*(ba)?sh\b", "wget | sh"),
+    ("batch", rb"(?i)powershell(?:\.exe)?\s+-(?:enc|encodedcommand)", "powershell -enc"),
+    ("batch", rb"(?i)mshta\s+", "mshta (HTA loader)"),
+    ("batch", rb"(?i)rundll32\s+", "rundll32 (DLL loader)"),
+]
+
+_SCRIPT_B64_BLOB = re.compile(rb"[A-Za-z0-9+/=]{128,}")
+
+
+def _detect_script_language(file_path: Path | None, data: bytes) -> str | None:
+    """Best-effort: filename extension first, shebang second."""
+    if file_path is not None:
+        ext = Path(file_path).suffix.lower()
+        if ext in _SCRIPT_EXTS:
+            return _SCRIPT_EXTS[ext]
+    if data.startswith(b"#!"):
+        first_line = data.split(b"\n", 1)[0].lower()
+        if b"python" in first_line:
+            return "python"
+        if b"bash" in first_line or b"/sh" in first_line:
+            return "bash"
+        if b"node" in first_line:
+            return "javascript"
+        if b"pwsh" in first_line or b"powershell" in first_line:
+            return "powershell"
+    return None
+
+
+def parse_script_overview(data: bytes,
+                          file_path: Path | None = None) -> dict | None:
+    """Static structure overview for script files (PowerShell, JavaScript,
+    Python, Bash, VBScript, Batch, HTA, WSH). Mirrors the shape of the
+    PE/ELF/Mach-O overviews so report rendering stays uniform across
+    binary and script samples.
+
+    Returns a dict with:
+    - ``language`` (best guess from extension + shebang)
+    - ``lines`` (total, non-blank, comment)
+    - ``longest_line`` (lines longer than ~2000 chars are a strong
+      obfuscation signal -- one-line-scripts that unpack the real
+      payload show up here)
+    - ``obfuscation_hits`` (named patterns matched, with counts)
+    - ``b64_blobs`` (standalone base64-looking blobs >=128 chars --
+      common dropper pattern)
+    - ``charset`` (ascii / mostly_ascii / non_ascii -- non-ASCII-heavy
+      scripts are rare outside obfuscation)
+
+    Returns None if the file doesn't look like a script (unknown extension
+    AND no shebang), so the caller can treat it as "not a script."
+    """
+    language = _detect_script_language(file_path, data)
+    if language is None:
+        return None
+    total_lines = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    non_blank_lines = 0
+    comment_lines = 0
+    longest_line = 0
+    comment_prefixes = {
+        "powershell": (b"#",),
+        "javascript": (b"//", b"/*"),
+        "vbscript": (b"'", b"REM "),
+        "python": (b"#",),
+        "bash": (b"#",),
+        "batch": (b"REM ", b"::", b"rem "),
+        "hta": (b"<!--",),
+        "wsh": (b"//", b"<!--"),
+    }.get(language, (b"#",))
+    for raw_line in data.split(b"\n"):
+        line = raw_line.strip()
+        if len(raw_line) > longest_line:
+            longest_line = len(raw_line)
+        if not line:
+            continue
+        non_blank_lines += 1
+        if any(line.startswith(p) for p in comment_prefixes):
+            comment_lines += 1
+    # Count obfuscation hits; scan only patterns for this language plus
+    # the "any-language" ones (none defined here, but kept for future).
+    hits: dict[str, int] = {}
+    for lang, pattern, label in _SCRIPT_OBFUSCATION_PATTERNS:
+        if lang != language:
+            continue
+        try:
+            matches = re.findall(pattern, data)
+        except re.error:
+            continue
+        if matches:
+            hits[label] = len(matches)
+    b64_blobs = _SCRIPT_B64_BLOB.findall(data)
+    # Charset estimate (sampling up to first 64KB to keep this cheap)
+    sample = data[:65536]
+    printable_ascii = sum(
+        1 for b in sample if 32 <= b < 127 or b in (9, 10, 13))
+    if not sample:
+        charset = "empty"
+    elif printable_ascii == len(sample):
+        charset = "ascii"
+    elif printable_ascii / len(sample) > 0.95:
+        charset = "mostly_ascii"
+    else:
+        charset = "non_ascii"
+    return {
+        "language": language,
+        "lines": {
+            "total": total_lines,
+            "non_blank": non_blank_lines,
+            "comment": comment_lines,
+        },
+        "longest_line": longest_line,
+        "obfuscation_hits": hits,
+        "obfuscation_score": sum(hits.values()) + min(5, len(b64_blobs)),
+        "b64_blobs": len(b64_blobs),
+        "b64_blob_max_length": max((len(b) for b in b64_blobs), default=0),
+        "charset": charset,
+        "size_bytes": len(data),
+    }
+
+
 def resolve_yara() -> str | None:
     return shutil.which("yara")
 
@@ -679,6 +839,12 @@ def triage_file(file_path: Path, yara_rules_dir: Path | None = None,
         macho_overview = parse_macho_overview(sample)
         if macho_overview is not None:
             result["macho"] = macho_overview
+    # Scripts can have any sniffed_type (script_shebang, unknown, or even
+    # a matched binary magic for polyglots); dispatch by extension + shebang
+    # regardless of the magic-based sniff, so .ps1 with no shebang still works.
+    script_overview = parse_script_overview(sample, file_path=file_path)
+    if script_overview is not None:
+        result["script"] = script_overview
 
     # Layered built-in detection rules (detection.py): PE structure,
     # dangerous API/string combos, script analysis, container listing,
