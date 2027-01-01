@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.13.0 — 2027-01-01
+
+**In-app auto-update checker** — queries GitHub for the latest
+release and tells the user what's newer, straight from the CLI.
+Plus a **Volatility wrapper** that closes the memdump-analysis loop
+(we produce memdumps with `memdump`; now there's a one-liner to run
+Volatility over them).
+
+**Auto-update checker:**
+
+- `lab.py update [--json] [--owner OWNER] [--repo REPO] [--timeout N]` —
+  queries the GitHub releases API, compares against `__version__`, and
+  surfaces either "up to date", "newer available with download URL for
+  your platform", or "no releases published yet". Exit codes: `0`
+  up-to-date, `1` check failed, `10` newer available (scriptable).
+- **`lab.py doctor` now opportunistically runs the check too** (3s
+  timeout, best-effort) and shows a one-line hint at the end of its
+  output. Never blocks on network failure.
+
+New module `updater.py` with:
+- `check_latest(current_version, owner, repo)` — pure-Python GitHub
+  release check. HTTPS-only, no redirect follow, 2 MiB bounded
+  response, never raises.
+- `parse_semver(tag)` / `compare_versions(a, b)` — proper semver
+  handling including v-prefix, prereleases (1.2.3-rc.1 < 1.2.3), and
+  graceful handling of non-semver tags.
+- `pick_asset_for_platform(assets, platform)` — picks the right binary
+  from the release's asset list based on the running OS. Matches the
+  naming convention the release workflow uses (`lab.exe`,
+  `lab-linux-x86_64`, `lab-macos-arm64`).
+- `format_check_result(result)` — renders a human-readable string
+  safe for any shape `check_latest` returns.
+
+What it intentionally does NOT do: auto-download and replace the
+running binary. Overwriting a running exe is blocked by Windows
+anyway and breaks Gatekeeper signatures on macOS. Shows the download
+URL and tells the user to swap it in themselves -- safer.
+
+**Volatility wrapper:**
+
+- `lab.py volatility <memdump> [--plugin X ...] [--vol PATH]
+  [--out-dir DIR] [--timeout N]` — runs Volatility 3 plugins over a
+  memdump `lab.py memdump` produced. Closes the
+  capture-to-analysis loop that previously required the user to
+  remember the Volatility incantations themselves. Default plugin
+  set: `windows.info`, `windows.pslist`, `windows.netstat`,
+  `windows.malfind`. Never raises on a missing Volatility install --
+  reports cleanly with an install hint.
+
+Volatility isn't bundled (huge dep tree); we detect and shell out.
+Validates plugin names so there's no shell-injection risk from
+`--plugin`.
+
+**Tests:** +34 new (30 updater + 4 argparse). Total **1051 tests
+passing** (up from 1017). New test file `tests/test_updater.py`.
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+98 → 100 (milestone). Version 1.12.0 → 1.13.0.
+
 ## 1.12.0 — 2027-01-01
 
 **Docs sweep** to catch USER_GUIDE up with the 28 new commands added

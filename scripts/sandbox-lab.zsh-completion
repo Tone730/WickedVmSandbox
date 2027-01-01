@@ -80,6 +80,8 @@ _sandbox_lab_commands() {
         'audit-search:filter audit log by action / VM name / time range'
         'audit-export:export audit log (filtered) to JSONL or CSV'
         'ioc-extract:extract IOCs from a pcap and export as MISP/STIX/Suricata/flat'
+        'update:check GitHub for a newer sandbox-lab release (auto-update checker)'
+        'volatility:run Volatility 3 plugins over a memdump we produced'
         'network-profiles:list network egress profiles and their risk'
         'capture-start:start a NIC packet capture (pcap)'
         'capture-stop:stop an active NIC capture'
