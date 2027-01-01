@@ -2155,6 +2155,256 @@ class FirmwareChipsetBootOrderTests(unittest.TestCase):
             lab.vm_extra_list("PersonalVM")
 
 
+class Win11PlatformStackTests(unittest.TestCase):
+    """TPM + Secure Boot: together with firmware=efi (landed in 1.7.0)
+    these are the trifecta Windows 11's HW-requirement check demands."""
+
+    def _lab(self, state="poweroff"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_tpm_2_0(self):
+        lab, calls = self._lab()
+        result = lab.set_tpm("SL-demo", "2.0")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--tpm-type", modify)
+        self.assertIn("2.0", modify)
+        self.assertEqual(result["tpm_type"], "2.0")
+
+    def test_tpm_rejects_invalid(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_tpm("SL-demo", "3.0")
+
+    def test_tpm_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError):
+            lab.set_tpm("SL-demo", "2.0")
+
+    def test_secure_boot_on_auto_enrolls_ms_keys(self):
+        lab, calls = self._lab()
+        lab.set_secure_boot("SL-demo", True)
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--secure-boot", modify)
+        self.assertIn("on", modify)
+        # Without auto-enrollment, Secure Boot blocks Windows 11 install
+        self.assertIn("--enroll-ms-keys", modify)
+
+    def test_secure_boot_off_does_not_enroll(self):
+        lab, calls = self._lab()
+        lab.set_secure_boot("SL-demo", False)
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("off", modify)
+        self.assertNotIn("--enroll-ms-keys", modify)
+
+    def test_secure_boot_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError):
+            lab.set_secure_boot("SL-demo", True)
+
+    def test_tpm_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_tpm("PersonalVM", "2.0")
+
+
+class SnapshotTreeTests(unittest.TestCase):
+    """Snapshot tree rendering using list_snapshots data."""
+
+    def _lab(self, snapshot_output):
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                return snapshot_output
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage"))
+
+    def test_empty_snapshot_list_reports_empty(self):
+        lab = self._lab("")
+        result = lab.snapshot_tree("SL-demo")
+        self.assertTrue(any("no snapshots" in line for line in result["lines"]))
+
+    def test_tree_includes_current_marker(self):
+        lab = self._lab(
+            'SnapshotName="clean"\n'
+            'SnapshotUUID="aaaa-1111"\n'
+            'SnapshotName-1="pre-payload"\n'
+            'SnapshotUUID-1="bbbb-2222"\n'
+            'CurrentSnapshotUUID="bbbb-2222"\n'
+        )
+        result = lab.snapshot_tree("SL-demo")
+        joined = "\n".join(result["lines"])
+        self.assertIn("clean", joined)
+        self.assertIn("pre-payload", joined)
+        # The current snapshot gets a star marker
+        current_line = next(
+            line for line in result["lines"] if "pre-payload" in line)
+        self.assertIn("*", current_line)
+        self.assertEqual(result["current"], "pre-payload")
+
+    def test_tree_rejects_non_lab_vm(self):
+        lab = self._lab("")
+        with self.assertRaises(LabError):
+            lab.snapshot_tree("PersonalVM")
+
+
+class AttachEmptyDvdTests(unittest.TestCase):
+    def _lab(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_attach_empty_dvd_uses_emptydrive_medium(self):
+        lab, calls = self._lab()
+        result = lab.attach_empty_dvd("SL-demo")
+        attach = next(c for c in calls if c[0] == "storageattach")
+        self.assertIn("--medium", attach)
+        self.assertIn("emptydrive", attach)
+        self.assertIn("--type", attach)
+        self.assertIn("dvddrive", attach)
+        self.assertEqual(result["port"], 1)
+
+    def test_attach_empty_dvd_custom_port(self):
+        lab, calls = self._lab()
+        lab.attach_empty_dvd("SL-demo", port=0, device=1,
+                             controller="IDE")
+        attach = next(c for c in calls if c[0] == "storageattach")
+        self.assertIn("IDE", attach)
+        self.assertIn("0", attach)  # port
+        self.assertIn("1", attach)  # device
+
+    def test_attach_empty_dvd_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.attach_empty_dvd("PersonalVM")
+
+
+class NatNetworkTests(unittest.TestCase):
+    """VBoxManage natnetwork create/remove/start/stop/list."""
+
+    def _lab(self, list_output=""):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[:2] == ("list", "natnets"):
+                    return list_output
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_create_uses_netname_and_network(self):
+        lab, calls = self._lab()
+        result = lab.nat_network_create("sandbox-nat", "10.42.0.0/24")
+        add = next(c for c in calls if c[:2] == ["natnetwork", "add"])
+        self.assertIn("--netname", add)
+        self.assertIn("sandbox-nat", add)
+        self.assertIn("--network", add)
+        self.assertIn("10.42.0.0/24", add)
+        self.assertIn("--enable", add)
+        self.assertEqual(result["network"], "10.42.0.0/24")
+
+    def test_create_rejects_invalid_cidr(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.nat_network_create("sandbox-nat", "10.42.0.0")  # no /NN
+        self.assertIn("CIDR", str(ctx.exception))
+
+    def test_create_rejects_shell_chars_in_name(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.nat_network_create("bad;name", "10.42.0.0/24")
+
+    def test_remove(self):
+        lab, calls = self._lab()
+        lab.nat_network_remove("sandbox-nat")
+        rm = next(c for c in calls if c[:2] == ["natnetwork", "remove"])
+        self.assertIn("--netname", rm)
+        self.assertIn("sandbox-nat", rm)
+
+    def test_start_stop(self):
+        lab, calls = self._lab()
+        lab.nat_network_start("sandbox-nat")
+        lab.nat_network_stop("sandbox-nat")
+        verbs = [tuple(c[:2]) for c in calls]
+        self.assertIn(("natnetwork", "start"), verbs)
+        self.assertIn(("natnetwork", "stop"), verbs)
+
+    def test_list_parses_records(self):
+        lab, _ = self._lab(list_output=(
+            "NetworkName: sandbox-nat\n"
+            "IP: 10.42.0.1\n"
+            "Network: 10.42.0.0/24\n"
+            "\n"
+            "NetworkName: analysis-nat\n"
+            "IP: 10.43.0.1\n"
+            "Network: 10.43.0.0/24\n"
+        ))
+        result = lab.nat_network_list()
+        self.assertEqual(len(result["networks"]), 2)
+        self.assertEqual(result["networks"][0]["NetworkName"], "sandbox-nat")
+
+
+class DhcpServerTests(unittest.TestCase):
+    def _lab(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_add_derives_lease_range_from_server_ip(self):
+        lab, calls = self._lab()
+        result = lab.dhcp_server_add("sandbox-net", "10.42.0.1")
+        self.assertEqual(result["lower_ip"], "10.42.0.10")
+        self.assertEqual(result["upper_ip"], "10.42.0.254")
+        add = next(c for c in calls if c[:2] == ["dhcpserver", "add"])
+        self.assertIn("--network", add)
+        self.assertIn("sandbox-net", add)
+        self.assertIn("--enable", add)
+
+    def test_add_honors_explicit_lease_range(self):
+        lab, _ = self._lab()
+        result = lab.dhcp_server_add(
+            "sandbox-net", "10.42.0.1",
+            lower_ip="10.42.0.100", upper_ip="10.42.0.200")
+        self.assertEqual(result["lower_ip"], "10.42.0.100")
+        self.assertEqual(result["upper_ip"], "10.42.0.200")
+
+    def test_add_rejects_malformed_server_ip(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.dhcp_server_add("sandbox-net", "not-an-ip")
+
+    def test_add_rejects_shell_chars_in_network(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.dhcp_server_add("bad;net", "10.42.0.1")
+
+    def test_remove(self):
+        lab, calls = self._lab()
+        lab.dhcp_server_remove("sandbox-net")
+        rm = next(c for c in calls if c[:2] == ["dhcpserver", "remove"])
+        self.assertIn("--network", rm)
+        self.assertIn("sandbox-net", rm)
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -2329,6 +2579,50 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.action, "set")
         self.assertEqual(args.key, "sandbox-lab/case")
         self.assertEqual(args.value, "INC-42")
+
+    def test_tpm_parses(self):
+        args = self.parser.parse_args(["tpm", "SL-demo", "2.0"])
+        self.assertEqual(args.command, "tpm")
+        self.assertEqual(args.tpm_type, "2.0")
+
+    def test_secure_boot_parses(self):
+        args = self.parser.parse_args(["secure-boot", "SL-demo", "on"])
+        self.assertEqual(args.command, "secure-boot")
+        self.assertEqual(args.state, "on")
+
+    def test_snapshot_tree_parses(self):
+        args = self.parser.parse_args(["snapshot-tree", "SL-demo"])
+        self.assertEqual(args.command, "snapshot-tree")
+
+    def test_attach_empty_dvd_parses(self):
+        args = self.parser.parse_args([
+            "attach-empty-dvd", "SL-demo",
+            "--controller", "SATA", "--port", "1", "--device", "0",
+        ])
+        self.assertEqual(args.command, "attach-empty-dvd")
+        self.assertEqual(args.controller, "SATA")
+        self.assertEqual(args.port, 1)
+
+    def test_nat_network_parses(self):
+        args = self.parser.parse_args([
+            "nat-network", "create", "sandbox-nat",
+            "--network", "10.42.0.0/24", "--no-dhcp",
+        ])
+        self.assertEqual(args.command, "nat-network")
+        self.assertEqual(args.action, "create")
+        self.assertEqual(args.name, "sandbox-nat")
+        self.assertEqual(args.network, "10.42.0.0/24")
+        self.assertTrue(args.no_dhcp)
+
+    def test_dhcp_server_parses(self):
+        args = self.parser.parse_args([
+            "dhcp-server", "add", "sandbox-net",
+            "--server-ip", "10.42.0.1",
+            "--lower-ip", "10.42.0.10", "--upper-ip", "10.42.0.254",
+        ])
+        self.assertEqual(args.command, "dhcp-server")
+        self.assertEqual(args.action, "add")
+        self.assertEqual(args.server_ip, "10.42.0.1")
 
 
 if __name__ == "__main__":

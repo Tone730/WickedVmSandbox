@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -2331,6 +2331,273 @@ class Lab:
         self.vbox.run("setextradata", name, key)
         self._log("vm_extra_unset", name=name, key=key)
         return {"name": name, "key": key, "unset": True}
+
+    def set_tpm(self, name: str, tpm_type: str) -> dict:
+        """Configure the virtual TPM (Trusted Platform Module) on a VM
+        via ``VBoxManage modifyvm --tpm-type``. Valid values:
+        ``none``, ``1.2``, ``2.0``, ``host``, ``swtpm``.
+
+        **Required for Windows 11** alongside UEFI + Secure Boot: Windows
+        11's hardware-requirement check needs TPM 2.0 present. Without
+        it, the installer refuses at the very first screen with a
+        "This PC can't run Windows 11" error.
+
+        VM must be stopped (boot-time device).
+        """
+        self.require_lab_vm(name)
+        valid = {"none", "1.2", "2.0", "host", "swtpm"}
+        if tpm_type not in valid:
+            raise LabError(
+                f"tpm_type must be one of {sorted(valid)}, got {tpm_type!r}")
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; TPM is a boot-time device "
+                    "and cannot be added/removed on a running VM.")
+        self.vbox.run("modifyvm", name, "--tpm-type", tpm_type)
+        self._log("set_tpm", name=name, tpm_type=tpm_type)
+        return {"name": name, "tpm_type": tpm_type}
+
+    def set_secure_boot(self, name: str, enable: bool) -> dict:
+        """Toggle UEFI Secure Boot on a VM via ``VBoxManage modifyvm
+        --secure-boot``. **Required for Windows 11** installer to
+        proceed past the "This PC can't run Windows 11" screen,
+        alongside firmware=efi and tpm=2.0.
+
+        When enabling Secure Boot on a VM that doesn't already have the
+        Microsoft UEFI certificates provisioned, VirtualBox auto-enrolls
+        them (``--secure-boot on`` implies ``--enroll-ms-keys`` for the
+        first enable). VM must be stopped.
+        """
+        self.require_lab_vm(name)
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; Secure Boot is a boot-time "
+                    "setting and cannot change on a running VM.")
+        args = ["modifyvm", name, "--secure-boot", "on" if enable else "off"]
+        if enable:
+            # Auto-enroll the Microsoft UEFI CA so Windows 11 installer
+            # accepts its own signed boot loader. Without this, enabling
+            # Secure Boot on a fresh VM breaks every boot path.
+            args.append("--enroll-ms-keys")
+        self.vbox.run(*args)
+        self._log("set_secure_boot", name=name, enable=enable)
+        return {"name": name, "secure_boot": enable}
+
+    def snapshot_tree(self, name: str) -> dict:
+        """Render a VM's snapshot graph as an ASCII tree. Reuses
+        ``list_snapshots`` for the structured data and adds the tree
+        layout. VirtualBox only stores a flat ordered list with a
+        ``CurrentSnapshotUUID`` pointer -- it does NOT store parent
+        pointers in a way that's easy to read back without replaying
+        the snapshot log -- so this lays out the snapshots in the
+        order VBoxManage emitted them (which is a valid pre-order
+        traversal) with a current-snapshot marker.
+
+        Returns ``{"name": name, "lines": [str], "current": str | None}``;
+        a caller can print ``lines`` verbatim.
+        """
+        self.require_lab_vm(name)
+        snap_data = self.list_snapshots(name)
+        lines: list[str] = []
+        snaps = snap_data["snapshots"]
+        current_uuid = snap_data.get("current_uuid")
+        current_name = None
+        if not snaps:
+            lines.append(f"(no snapshots on {name})")
+        else:
+            lines.append(f"{name}")
+            for i, snap in enumerate(snaps):
+                is_last = (i == len(snaps) - 1)
+                branch = "└── " if is_last else "├── "
+                marker = " *" if snap.get("current") else ""
+                desc = snap.get("description") or ""
+                if desc:
+                    desc = f"  [{desc}]"
+                lines.append(f"{branch}{snap.get('name', '?')}{marker}{desc}")
+                if snap.get("current"):
+                    current_name = snap.get("name")
+            lines.append("")
+            lines.append("* = current snapshot" if current_name else
+                         "(no current snapshot marker)")
+        self._log("snapshot_tree", name=name, count=len(snaps))
+        return {
+            "name": name, "lines": lines,
+            "current": current_name, "current_uuid": current_uuid,
+        }
+
+    def attach_empty_dvd(self, name: str, port: int = 1, device: int = 0,
+                        controller: str = "SATA") -> dict:
+        """Attach an empty virtual DVD drive to a VM via ``VBoxManage
+        storageattach --medium emptydrive``. Useful for clearing a
+        previously-attached sample ISO without removing the drive
+        entirely (``--medium none`` detaches the whole drive, which
+        Windows guests sometimes notice as missing hardware on next
+        boot).
+
+        Default port/device is SATA 1-0, which is where our standard
+        base VMs have their DVD drive (SATA 0-0 is the system disk).
+        """
+        self.require_lab_vm(name)
+        self.vbox.run("storageattach", name,
+                      "--storagectl", controller,
+                      "--port", str(port), "--device", str(device),
+                      "--type", "dvddrive",
+                      "--medium", "emptydrive")
+        self._log("attach_empty_dvd", name=name, controller=controller,
+                  port=port, device=device)
+        return {
+            "name": name, "controller": controller,
+            "port": port, "device": device,
+        }
+
+    def nat_network_create(self, name: str, network: str,
+                           enable: bool = True, dhcp: bool = True,
+                           ipv6: bool = False) -> dict:
+        """Create a NAT Network via ``VBoxManage natnetwork add``. NAT
+        Networks differ from VirtualBox's per-VM NAT in that multiple
+        VMs share one virtual router -- they can talk to each other
+        (unlike per-VM NAT which isolates) AND reach the internet
+        through a single NAT egress point (unlike intnet which is
+        fully isolated). Useful for multi-VM analysis scenarios where
+        samples need to talk to each other (a C2 + implant pair) but
+        you still want a controllable egress edge.
+
+        ``network`` is the CIDR for the network's virtual subnet
+        (e.g. ``10.42.0.0/24``). Validated as a plausible CIDR; we do
+        not do full IPaddress validation because VBoxManage will
+        reject malformed ones with its own error.
+        """
+        if not name or not isinstance(name, str) \
+                or any(c in name for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid nat network name: {name!r}")
+        if "/" not in network:
+            raise LabError(
+                f"network must be CIDR (e.g. 10.42.0.0/24), got {network!r}")
+        args = ["natnetwork", "add", "--netname", name,
+                "--network", network,
+                "--enable" if enable else "--disable",
+                "--dhcp", "on" if dhcp else "off"]
+        if ipv6:
+            args.append("--ipv6")
+            args.append("on")
+        self.vbox.run(*args)
+        self._log("nat_network_create", name=name, network=network,
+                  enable=enable, dhcp=dhcp, ipv6=ipv6)
+        return {"name": name, "network": network, "enable": enable,
+                "dhcp": dhcp, "ipv6": ipv6}
+
+    def nat_network_remove(self, name: str) -> dict:
+        """Remove a NAT Network via ``VBoxManage natnetwork remove``."""
+        if not name or any(c in name for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid nat network name: {name!r}")
+        self.vbox.run("natnetwork", "remove", "--netname", name)
+        self._log("nat_network_remove", name=name)
+        return {"name": name, "removed": True}
+
+    def nat_network_start(self, name: str) -> dict:
+        """Start a NAT Network (spawn its router) via ``VBoxManage
+        natnetwork start``. Usually autostarted on VM boot; this is for
+        the rare case you want the network up before any VM attached."""
+        if not name or any(c in name for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid nat network name: {name!r}")
+        self.vbox.run("natnetwork", "start", "--netname", name)
+        self._log("nat_network_start", name=name)
+        return {"name": name, "started": True}
+
+    def nat_network_stop(self, name: str) -> dict:
+        """Stop a NAT Network via ``VBoxManage natnetwork stop``."""
+        if not name or any(c in name for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid nat network name: {name!r}")
+        self.vbox.run("natnetwork", "stop", "--netname", name)
+        self._log("nat_network_stop", name=name)
+        return {"name": name, "stopped": True}
+
+    def nat_network_list(self) -> dict:
+        """Enumerate NAT Networks via ``VBoxManage list natnets``.
+        Parses the multi-record "NetworkName: ... IP: ... Network: ..."
+        output VBoxManage produces into structured dicts."""
+        output = self.vbox.run("list", "natnets", check=False)
+        records: list[dict] = []
+        current: dict = {}
+        for line in output.splitlines():
+            line = line.strip()
+            if not line:
+                if current:
+                    records.append(current)
+                    current = {}
+                continue
+            if ":" in line:
+                key, _, value = line.partition(":")
+                current[key.strip()] = value.strip()
+        if current:
+            records.append(current)
+        self._log("nat_network_list", count=len(records))
+        return {"networks": records}
+
+    def dhcp_server_add(self, network_name: str, server_ip: str,
+                        netmask: str = "255.255.255.0",
+                        lower_ip: str | None = None,
+                        upper_ip: str | None = None,
+                        enabled: bool = True) -> dict:
+        """Attach a DHCP server to an internal network via ``VBoxManage
+        dhcpserver add``. Without this, guests on an isolated intnet
+        never get a DHCP lease and either pick a link-local address
+        or nothing -- fine for "no network" analysis but painful when
+        you want a realistic-looking network where guests have stable
+        IPs (which many malware families expect before they'll even
+        start their payload).
+
+        ``network_name`` is the intnet name (e.g. ``sandbox-net``,
+        which is what the default isolated profile uses). IP validation
+        is basic structural; VBoxManage rejects anything else with
+        its own error.
+        """
+        if not network_name or any(c in network_name for c in (";", "|", "\n")):
+            raise LabError(f"invalid network name: {network_name!r}")
+        for label, v in (("server_ip", server_ip), ("netmask", netmask)):
+            if not v or v.count(".") != 3:
+                raise LabError(f"invalid {label}: {v!r}")
+        if lower_ip is None or upper_ip is None:
+            # Derive a sensible default range from the server IP:
+            # if server is X.Y.Z.1, lease X.Y.Z.10 - X.Y.Z.254
+            try:
+                parts = server_ip.split(".")
+                base = ".".join(parts[:3])
+                lower_ip = lower_ip or f"{base}.10"
+                upper_ip = upper_ip or f"{base}.254"
+            except Exception:
+                raise LabError(
+                    f"cannot derive lease range from server_ip {server_ip!r}; "
+                    "pass --lower-ip and --upper-ip explicitly")
+        self.vbox.run("dhcpserver", "add",
+                      "--network", network_name,
+                      "--server-ip", server_ip,
+                      "--netmask", netmask,
+                      "--lower-ip", lower_ip,
+                      "--upper-ip", upper_ip,
+                      "--enable" if enabled else "--disable")
+        self._log("dhcp_server_add", network=network_name,
+                  server_ip=server_ip, lower=lower_ip, upper=upper_ip)
+        return {
+            "network": network_name, "server_ip": server_ip,
+            "netmask": netmask, "lower_ip": lower_ip, "upper_ip": upper_ip,
+            "enabled": enabled,
+        }
+
+    def dhcp_server_remove(self, network_name: str) -> dict:
+        """Remove a DHCP server from an internal network via
+        ``VBoxManage dhcpserver remove``."""
+        if not network_name or any(c in network_name for c in (";", "|", "\n")):
+            raise LabError(f"invalid network name: {network_name!r}")
+        self.vbox.run("dhcpserver", "remove", "--network", network_name)
+        self._log("dhcp_server_remove", network=network_name)
+        return {"network": network_name, "removed": True}
 
     def metrics_setup(self, name: str, period_seconds: int = 5,
                       samples_to_keep: int = 1200) -> dict:
@@ -5627,6 +5894,73 @@ def build_parser() -> argparse.ArgumentParser:
     vm_extra_cmd.add_argument("--json", action="store_true",
                                help="emit JSON (applies to list/get)")
 
+    tpm_cmd = sub.add_parser(
+        "tpm", parents=[common],
+        help="configure virtual TPM (required for Windows 11 guests)",
+    )
+    tpm_cmd.add_argument("name")
+    tpm_cmd.add_argument("tpm_type", choices=["none", "1.2", "2.0", "host", "swtpm"],
+                         help="TPM type; Windows 11 needs 2.0 alongside EFI+SecureBoot")
+
+    sb_cmd = sub.add_parser(
+        "secure-boot", parents=[common],
+        help="toggle UEFI Secure Boot (required for Windows 11 guests)",
+    )
+    sb_cmd.add_argument("name")
+    sb_cmd.add_argument("state", choices=["on", "off"])
+
+    snap_tree_cmd = sub.add_parser(
+        "snapshot-tree", parents=[common],
+        help="render a VM's snapshot graph as an ASCII tree with current marker",
+    )
+    snap_tree_cmd.add_argument("name")
+
+    attach_empty_dvd_cmd = sub.add_parser(
+        "attach-empty-dvd", parents=[common],
+        help="attach an empty DVD drive (clears sample ISO without removing the drive)",
+    )
+    attach_empty_dvd_cmd.add_argument("name")
+    attach_empty_dvd_cmd.add_argument("--controller", default="SATA",
+                                       help="storage controller name (default: SATA)")
+    attach_empty_dvd_cmd.add_argument("--port", type=int, default=1,
+                                       help="port number (default: 1)")
+    attach_empty_dvd_cmd.add_argument("--device", type=int, default=0,
+                                       help="device number (default: 0)")
+
+    nat_net_cmd = sub.add_parser(
+        "nat-network", parents=[common],
+        help="NAT Network for multi-VM scenarios (create/remove/start/stop/list)",
+    )
+    nat_net_cmd.add_argument("action",
+                              choices=["create", "remove", "start", "stop", "list"])
+    nat_net_cmd.add_argument("name", nargs="?", default=None,
+                              help="NAT network name (not needed for `list`)")
+    nat_net_cmd.add_argument("--network", default=None,
+                              help="CIDR (e.g. 10.42.0.0/24); required for `create`")
+    nat_net_cmd.add_argument("--no-dhcp", action="store_true",
+                              help="create without DHCP (default: DHCP enabled)")
+    nat_net_cmd.add_argument("--ipv6", action="store_true",
+                              help="create with IPv6 enabled")
+    nat_net_cmd.add_argument("--json", action="store_true",
+                              help="emit JSON (applies to list)")
+
+    dhcp_cmd = sub.add_parser(
+        "dhcp-server", parents=[common],
+        help="attach/remove a DHCP server to an internal network",
+    )
+    dhcp_cmd.add_argument("action", choices=["add", "remove"])
+    dhcp_cmd.add_argument("network",
+                           help="intnet name (e.g. sandbox-net for the default isolated profile)")
+    dhcp_cmd.add_argument("--server-ip", default=None,
+                           help="DHCP server IP (required for add)")
+    dhcp_cmd.add_argument("--netmask", default="255.255.255.0")
+    dhcp_cmd.add_argument("--lower-ip", default=None,
+                           help="lease range start; default: server IP .10 octet")
+    dhcp_cmd.add_argument("--upper-ip", default=None,
+                           help="lease range end; default: server IP .254 octet")
+    dhcp_cmd.add_argument("--disable", action="store_true",
+                           help="add but do not enable (default: enabled)")
+
     metrics_cmd = sub.add_parser(
         "metrics", parents=[common],
         help="host-side telemetry from the hypervisor (CPU/RAM/disk/net); setup or query",
@@ -6416,6 +6750,76 @@ def main(argv: list[str] | None = None) -> int:
             result = lab.snapshot_rename(args.name, args.old, args.new,
                                          description=args.description)
             print(f"Snapshot {result['old']!r} -> {result['new']!r} on {result['name']}")
+        elif args.command == "tpm":
+            result = lab.set_tpm(args.name, args.tpm_type)
+            print(f"{result['name']} TPM set to {result['tpm_type']}")
+        elif args.command == "secure-boot":
+            result = lab.set_secure_boot(args.name, args.state == "on")
+            print(f"{result['name']} Secure Boot: {'on' if result['secure_boot'] else 'off'}")
+            if result["secure_boot"]:
+                print("(Microsoft UEFI keys auto-enrolled)")
+        elif args.command == "snapshot-tree":
+            result = lab.snapshot_tree(args.name)
+            for line in result["lines"]:
+                print(line)
+        elif args.command == "attach-empty-dvd":
+            result = lab.attach_empty_dvd(args.name,
+                                          port=args.port,
+                                          device=args.device,
+                                          controller=args.controller)
+            print(f"Empty DVD attached to {result['name']} "
+                  f"({result['controller']} {result['port']}-{result['device']})")
+        elif args.command == "nat-network":
+            if args.action == "create":
+                if not args.name or not args.network:
+                    raise LabError("`nat-network create` requires name and --network")
+                result = lab.nat_network_create(
+                    args.name, args.network,
+                    dhcp=not args.no_dhcp, ipv6=args.ipv6)
+                print(f"NAT network {result['name']!r} created ({result['network']})")
+            elif args.action == "remove":
+                if not args.name:
+                    raise LabError("`nat-network remove` requires a name")
+                result = lab.nat_network_remove(args.name)
+                print(f"NAT network {result['name']!r} removed")
+            elif args.action == "start":
+                if not args.name:
+                    raise LabError("`nat-network start` requires a name")
+                result = lab.nat_network_start(args.name)
+                print(f"NAT network {result['name']!r} started")
+            elif args.action == "stop":
+                if not args.name:
+                    raise LabError("`nat-network stop` requires a name")
+                result = lab.nat_network_stop(args.name)
+                print(f"NAT network {result['name']!r} stopped")
+            else:  # list
+                result = lab.nat_network_list()
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                elif not result["networks"]:
+                    print("(no NAT networks configured)")
+                else:
+                    for net in result["networks"]:
+                        name_v = (net.get("NetworkName") or
+                                  net.get("networkName") or "?")
+                        cidr = (net.get("Network") or
+                                net.get("IP") or "")
+                        print(f"{name_v:<24} {cidr}")
+        elif args.command == "dhcp-server":
+            if args.action == "add":
+                if not args.server_ip:
+                    raise LabError("`dhcp-server add` requires --server-ip")
+                result = lab.dhcp_server_add(
+                    args.network, args.server_ip,
+                    netmask=args.netmask,
+                    lower_ip=args.lower_ip, upper_ip=args.upper_ip,
+                    enabled=not args.disable)
+                print(f"DHCP server on {result['network']} at "
+                      f"{result['server_ip']} (leases {result['lower_ip']}-"
+                      f"{result['upper_ip']})")
+            else:  # remove
+                result = lab.dhcp_server_remove(args.network)
+                print(f"DHCP server removed from {result['network']}")
         elif args.command == "vm-extra":
             if args.action == "set":
                 if args.key is None or args.value is None:
