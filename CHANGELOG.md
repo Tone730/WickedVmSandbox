@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.15.0 — 2027-01-01
+
+**What's in the VM** vs. **what runs in sandbox-lab**: the VM is a
+full Windows / Linux computer and you install Chrome, Firefox, Steam
+games, Office, whatever you want inside it. sandbox-lab manages the
+VM; it doesn't replace what the OS inside can run. What was
+genuinely missing was a way to **automate inside-guest actions from
+the host CLI** -- that's this release.
+
+**Guest command-control** (requires Guest Additions in the guest):
+
+- `lab.py guest-exec <vm> <program> [args...] [--username U]
+  [--password P] [--no-wait] [--timeout-ms N] [--workdir PATH]` —
+  run a program inside a VM via `VBoxManage guestcontrol run`.
+  Launches installers, starts a browser so a URL opens, kicks off
+  inside-guest tools. argv is a list (no shell interpolation, no
+  injection path from user input). `--no-wait` for fire-and-forget.
+- `lab.py guest-copy-to <vm> <host-file> <guest-path>` — copy a file
+  INTO a running VM (guestcontrol copyto).
+- `lab.py guest-copy-from <vm> <guest-path> <host-file>` — copy a
+  file FROM a running VM back to host (guestcontrol copyfrom).
+
+**Isolation warning documented inline**: for an `analysis`-purpose
+VM holding a suspicious sample, prefer `attach-iso` + `transfer-in`
+(file-only, no exec channel). For `testing`-purpose or base-VM
+building, guest-exec is fine and a big convenience.
+
+**Interactive shell / REPL:**
+
+- `lab.py shell` — interactive REPL. Saves typing
+  `python3 lab.py` / `.\\lab.exe` every single invocation when
+  doing a lot of back-to-back lab operations. Features:
+  - `help` / `help <command>` — overview + per-command flag help
+  - `<command> [args...]` — any lab.py subcommand (shlex-quoted)
+  - `!<cmd>` — host shell escape
+  - `exit` / `quit` / Ctrl-D — leave
+  - Shlex-split input so quoting works
+  - Config-path carries through from whatever launched `shell`
+
+Deliberately minimal: no completion, no colours, no fancy prompt.
+It's a speed-up for interactive work, not a shell replacement.
+
+**Batch detonation:**
+
+- `lab.py bulk-run <files...> [--folder DIR] --out DIR [run-flags...]` —
+  sequential batch detonation (the `run` equivalent of the existing
+  batch `check --folder`). Each sample gets its own fresh VM, its
+  own bundle directory, and the full evidence layout. A
+  `bulk-summary.json` at the end rolls up results. Capped at 50
+  samples per invocation (a full detonation is expensive).
+  Sequential, not parallel — `run` needs exclusive capture +
+  tripwire state per host.
+
+**Tests:** +16 new (11 guest-exec/copy + 5 argparse). Total **1092
+tests passing** (up from 1076).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+103 → 108. Version 1.14.0 → 1.15.0.
+
 ## 1.14.0 — 2027-01-01
 
 Three new capabilities guided by "what's still missing that real

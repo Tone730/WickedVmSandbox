@@ -35,7 +35,7 @@ for `lab.exe` (Windows) / `lab-linux-x86_64` / `lab-macos-arm64`. Drop it in
 a folder, `lab.exe setup`, and you're running. Full install walkthrough in
 [INSTALL.md](INSTALL.md).
 
-**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.14.0 (`lab.py --version`), 103 subcommands.
+**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.15.0 (`lab.py --version`), 108 subcommands.
 
 ## Test a file: `check` first, then `run`
 
@@ -246,7 +246,7 @@ files written, nothing submitted, no VM changed.
   samples, so one aggregate entropy number isn't the only signal before
   deciding something's worth a detonation.
 - **(new)** A one-screen dashboard (`status`) and an interactive,
-  categorized menu (`menu`) so you don't have to memorize 103 subcommands
+  categorized menu (`menu`) so you don't have to memorize 108 subcommands
   and their flags to use this day to day (the menu lists `check`/`run`/
   `pcap-summary` first and omits only `mcp-server` and `menu` itself)
   — both now color-coded (respects
