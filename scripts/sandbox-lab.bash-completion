@@ -45,7 +45,7 @@ _sandbox_lab_complete() {
         tpm secure-boot snapshot-tree attach-empty-dvd nat-network dhcp-server \
         repro import win11-preset clone-full hostonly profile \
         screenshot screenshot-timelapse disk-compact vm-group compare-runs \
-        audit-search audit-export ioc-extract"
+        audit-search audit-export ioc-extract update volatility"
 
     local global_flags="--config --dry-run --no-color --version --help"
 

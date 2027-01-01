@@ -3347,6 +3347,23 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.fmt, "misp")
         self.assertEqual(args.info, "case-42 extraction")
 
+    def test_update_parses(self):
+        args = self.parser.parse_args(["update", "--json", "--timeout", "5"])
+        self.assertEqual(args.command, "update")
+        self.assertTrue(args.json)
+        self.assertEqual(args.timeout, 5)
+
+    def test_volatility_parses(self):
+        args = self.parser.parse_args([
+            "volatility", "/tmp/mem.elf",
+            "--plugin", "windows.info", "--plugin", "windows.pslist",
+            "--out-dir", "/tmp/vol-out",
+            "--timeout", "120",
+        ])
+        self.assertEqual(args.command, "volatility")
+        self.assertEqual(args.plugins, ["windows.info", "windows.pslist"])
+        self.assertEqual(args.timeout, 120)
+
 
 if __name__ == "__main__":
     unittest.main()

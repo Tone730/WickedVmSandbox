@@ -41,6 +41,7 @@ import malware_bazaar
 import network_profiles
 import notify
 import profiles as _profiles
+import updater as _updater
 import pcap_summary
 import protection
 import report_html
@@ -95,7 +96,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -6115,6 +6116,22 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
     if os.name == "nt":
         print("WARNING: use this Windows controller only for ordinary app testing;")
         print("known/high-risk malware belongs on a separate physical CAPEv2 + KVM host.")
+    # Opportunistic update check (best-effort; network failure is fine).
+    # Shows "up to date" or "newer available" as a last line. Never blocks.
+    try:
+        update_result = _updater.check_latest(
+            __version__, timeout_s=3)
+        if update_result.get("ok"):
+            if update_result.get("is_newer"):
+                print(c_warn(
+                    f"Update available: {update_result['current']} -> "
+                    f"{update_result['latest']}  "
+                    f"({update_result.get('release_url', '')})"))
+                print(c_dim("  Run `lab.py update` for download info."))
+            elif update_result.get("latest"):
+                print(c_dim(f"sandbox-lab {update_result['current']} is up to date."))
+    except Exception:
+        pass  # Never let the doctor command fail over an update-check glitch.
     return 0 if config.base_vm in names else 2
 
 
@@ -7182,6 +7199,37 @@ def build_parser() -> argparse.ArgumentParser:
     ioc_extract_cmd.add_argument("--info", default="sandbox-lab extracted IOCs",
                                    help="MISP event 'info' field (misp only)")
 
+    update_cmd = sub.add_parser(
+        "update", parents=[common],
+        help="check for a newer sandbox-lab release on GitHub (auto-update checker)",
+    )
+    update_cmd.add_argument("--json", action="store_true",
+                              help="emit the check result as JSON")
+    update_cmd.add_argument("--owner", default=_updater.DEFAULT_OWNER,
+                              help="GitHub owner to check")
+    update_cmd.add_argument("--repo", default=_updater.DEFAULT_REPO,
+                              help="GitHub repo to check")
+    update_cmd.add_argument("--timeout", type=int, default=10,
+                              help="network timeout in seconds (default 10)")
+
+    volatility_cmd = sub.add_parser(
+        "volatility", parents=[common],
+        help="run Volatility 3 plugins over a memdump (what `memdump` produces)",
+    )
+    volatility_cmd.add_argument("memdump", type=Path,
+                                  help="ELF64 memdump path (from `lab.py memdump <vm>`)")
+    volatility_cmd.add_argument("--plugin", action="append", default=None,
+                                  dest="plugins",
+                                  help="Volatility plugin to run (repeatable). "
+                                       "Default: windows.info, windows.pslist, "
+                                       "windows.netstat, windows.malfind")
+    volatility_cmd.add_argument("--vol", default=None,
+                                  help="path to volatility binary (default: 'vol' on PATH)")
+    volatility_cmd.add_argument("--out-dir", type=Path, default=None,
+                                  help="save each plugin's output to a file in this directory")
+    volatility_cmd.add_argument("--timeout", type=int, default=300,
+                                  help="per-plugin timeout in seconds (default 300)")
+
     setup_cmd = sub.add_parser(
         "setup", parents=[common], help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
     setup_cmd.add_argument("--vt-key", default=None,
@@ -7525,6 +7573,78 @@ def main(argv: list[str] | None = None) -> int:
                     since_utc=args.since, until_utc=args.until)
             print(f"Exported {result['records']} record(s) to {result['path']}")
             return 0
+        if args.command == "update":
+            result = _updater.check_latest(
+                __version__, owner=args.owner, repo=args.repo,
+                timeout_s=args.timeout)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(_updater.format_check_result(result))
+            # Exit codes: 0 up-to-date, 1 check failed, 10 update available
+            if not result.get("ok"):
+                return 1
+            if result.get("is_newer"):
+                return 10
+            return 0
+        if args.command == "volatility":
+            # Thin wrapper over the `vol` / `volatility3` CLI. We don't
+            # bundle Volatility (huge dep) -- detect and shell out. Each
+            # plugin's output goes to stdout by default, or to a file in
+            # --out-dir. Never raises on a missing Volatility install;
+            # reports it cleanly so callers can install and retry.
+            vol_bin = args.vol or shutil.which("vol") or shutil.which("vol.py") \
+                or shutil.which("volatility3") or shutil.which("volatility")
+            if not vol_bin:
+                print("ERROR: volatility not found on PATH. Install it with:",
+                      file=sys.stderr)
+                print("  pip install volatility3", file=sys.stderr)
+                print("  # or: git clone https://github.com/volatilityfoundation/volatility3",
+                      file=sys.stderr)
+                return 1
+            memdump = args.memdump.expanduser().resolve()
+            if not memdump.is_file():
+                raise LabError(f"memdump not found: {memdump}")
+            plugins = args.plugins or [
+                "windows.info", "windows.pslist",
+                "windows.netstat", "windows.malfind",
+            ]
+            # Validate plugin names so we never shell-inject
+            for p in plugins:
+                if not re.match(r"^[A-Za-z0-9._-]+$", p):
+                    raise LabError(f"invalid plugin name: {p!r}")
+            if args.out_dir:
+                args.out_dir.mkdir(parents=True, exist_ok=True)
+            results: list[dict] = []
+            for plugin in plugins:
+                print(f"\n=== {plugin} ===")
+                cmd = [vol_bin, "-f", str(memdump), plugin]
+                try:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, text=True,
+                        timeout=args.timeout, check=False,
+                        encoding="utf-8", errors="replace")
+                    if args.out_dir:
+                        out_file = args.out_dir / f"{memdump.stem}.{plugin}.txt"
+                        out_file.write_text(
+                            proc.stdout or "", encoding="utf-8")
+                        print(f"(output -> {out_file})")
+                    else:
+                        print(proc.stdout or "(no output)")
+                    if proc.stderr:
+                        print(f"[stderr]\n{proc.stderr}", file=sys.stderr)
+                    results.append({"plugin": plugin,
+                                    "returncode": proc.returncode,
+                                    "bytes": len(proc.stdout or "")})
+                except subprocess.TimeoutExpired:
+                    print(f"TIMEOUT after {args.timeout}s", file=sys.stderr)
+                    results.append({"plugin": plugin, "timeout": True})
+                except OSError as exc:
+                    print(f"ERROR running {plugin}: {exc}", file=sys.stderr)
+                    results.append({"plugin": plugin, "error": str(exc)})
+            failures = [r for r in results if r.get("returncode", 0) != 0
+                        or r.get("timeout") or r.get("error")]
+            return 2 if failures else 0
         if args.command == "ioc-extract":
             # Run pcap-summary to get a structured summary dict, then
             # hand it to ioc_export for the requested output format.
