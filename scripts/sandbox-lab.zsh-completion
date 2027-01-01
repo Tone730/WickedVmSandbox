@@ -49,6 +49,8 @@ _sandbox_lab_commands() {
         'cpu-profile:set VM reported CPU model (modifyvm --cpu-profile)'
         'list-snapshots:structured snapshot list for a VM'
         'host-info:host-side networking and CPU diagnostic dump'
+        'verify-ova:verify an OVA against its SHA-256 manifest'
+        'list-ostypes:enumerate VBoxManage OS type strings (for build-base --os-type)'
         'network-profiles:list network egress profiles and their risk'
         'capture-start:start a NIC packet capture (pcap)'
         'capture-stop:stop an active NIC capture'

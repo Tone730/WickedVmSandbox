@@ -584,7 +584,7 @@ class AuditLimitAndStatusCountTests(RootPatchTestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertEqual(lab_module.__version__, "1.5.0")
+        self.assertEqual(lab_module.__version__, "1.6.0")
 
 
 if __name__ == "__main__":
