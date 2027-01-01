@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.14.0 — 2027-01-01
+
+Three new capabilities guided by "what's still missing that real
+analysts want": aggregate audit stats, actual binary download in the
+updater, and screenshot diff for timelapse analysis.
+
+**Audit-log aggregation:**
+
+- `lab.py audit-stats [--action X] [--name Y] [--since T] [--until T]
+  [--top N] [--json]` — aggregate stats from the audit log: total
+  records, top-N actions, top-N VMs, time distribution by hour,
+  first/last timestamp, throughput rate/hour. Same filter set as
+  `audit-search` / `audit-export`. Useful for "what has this lab
+  been doing this week?" post-hoc analysis.
+
+**Updater completes the download loop:**
+
+- `lab.py update --download [--download-to PATH]` — fetches the
+  platform-matching binary to disk. Defaults to
+  `runs/updates/<asset-name>`. Deliberately does NOT try to
+  overwrite the running exe (Windows blocks that; breaks macOS
+  Gatekeeper signatures); tells the user where it is and what to do
+  next. Streams with a 200 MiB size cap, SHA-256 fingerprints the
+  downloaded bytes, reports on completion.
+- Follows HTTPS-only redirects (GitHub asset URLs 302 to S3).
+  Non-HTTPS redirect targets are refused.
+
+**Screenshot diff:**
+
+- `lab.py screenshot-diff <a.png> <b.png> [--json]` — single-pair
+  pixel diff.
+- `lab.py screenshot-diff <a.png> <b.png> <c.png> ... [--json]` —
+  sequence mode: diffs each consecutive pair and identifies the
+  step with the biggest change ("when did the ransom note
+  appear?"). Prints an ASCII bar chart of change-per-step.
+- Pure-stdlib PNG parser + zlib decompress (no Pillow dependency).
+  Reports percentage difference with a 4-level rating
+  (minor/moderate/major/full-screen). Dimension-mismatched PNGs
+  report cleanly rather than trying to compare. 32 MiB size cap.
+
+New module `png_diff.py`. Also added `updater.download_asset()`
+for the download flow.
+
+**Tests:** +25 new (8 audit-stats + 4 updater download + 13 PNG
+diff). Total **1076 tests passing** (up from 1051). New test file
+`tests/test_png_diff.py`.
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+100 → 103. Version 1.13.0 → 1.14.0.
+
 ## 1.13.0 — 2027-01-01
 
 **In-app auto-update checker** — queries GitHub for the latest

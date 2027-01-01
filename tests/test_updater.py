@@ -241,6 +241,76 @@ class FormatResultTests(unittest.TestCase):
         self.assertIn("no releases", text)
 
 
+class DownloadAssetTests(unittest.TestCase):
+    """download_asset: stream asset bytes to a file with size cap +
+    HTTPS-only redirect policy."""
+
+    def _opener_returning_bytes(self, body: bytes):
+        from io import BytesIO
+
+        class FakeResponse:
+            def __init__(self):
+                self.buf = BytesIO(body)
+
+            def read(self, n=-1):
+                return self.buf.read(n) if n > 0 else self.buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResponse()
+
+        return FakeOpener()
+
+    def test_download_writes_file_and_reports_sha256(self):
+        from updater import download_asset
+        import tempfile
+        import hashlib
+        payload = b"fake binary contents " * 1000
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "sub" / "lab.exe"
+            result = download_asset(
+                "https://example.com/lab.exe", dest,
+                _opener=self._opener_returning_bytes(payload))
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["bytes"], len(payload))
+            self.assertEqual(result["sha256"],
+                             hashlib.sha256(payload).hexdigest())
+            self.assertEqual(dest.read_bytes(), payload)
+            # .part temp file cleaned up
+            self.assertFalse(dest.with_suffix(dest.suffix + ".part").exists())
+
+    def test_download_refuses_non_https_url(self):
+        from updater import download_asset
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            result = download_asset(
+                "http://example.com/lab.exe", Path(tmp) / "out")
+            self.assertFalse(result["ok"])
+            self.assertIn("HTTPS", result["error"])
+
+    def test_download_enforces_size_cap(self):
+        from updater import download_asset
+        import tempfile
+        # 1 MB body; cap at 100 bytes
+        payload = b"x" * (1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out"
+            result = download_asset(
+                "https://example.com/lab.exe", dest,
+                max_bytes=100,
+                _opener=self._opener_returning_bytes(payload))
+            self.assertFalse(result["ok"])
+            self.assertIn("exceeded", result["error"])
+            # .part file cleaned up on cap-exceeded
+            self.assertFalse(dest.exists())
+
+
 class DetectPlatformTests(unittest.TestCase):
     def test_detects_linux(self):
         with _mock.patch("sys.platform", "linux"):

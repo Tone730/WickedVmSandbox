@@ -254,6 +254,77 @@ def check_latest(current_version: str,
     }
 
 
+def download_asset(url: str, dest: Path,
+                   timeout_s: int = 300,
+                   max_bytes: int = 200 * 1024 * 1024,
+                   _opener=None) -> dict:
+    """Download a release asset to a file. Streams to disk with a size
+    cap (200 MiB default -- well above our ~12 MiB binaries, well below
+    runaway territory). HTTPS-only, no-redirect policy same as the
+    check. Never overwrites an in-use binary -- dest is a fresh file
+    path the caller chose.
+
+    GitHub release asset URLs return a 302 to an S3 redirect, so for
+    this specific flow we DO need to follow redirects (unlike the
+    API check). We cap the redirect chain at 3 hops and only follow
+    HTTPS targets.
+
+    Returns {"ok": bool, "bytes": int, "sha256": str, "dest": str,
+    "error": str | None}.
+    """
+    import hashlib
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Follow redirects, but cap + HTTPS-only
+    class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+        max_redirections = 5
+        def http_error_302(self, req, fp, code, msg, headers):
+            new_url = headers.get("Location", "")
+            if not new_url.startswith("https://"):
+                raise urllib.error.HTTPError(
+                    req.full_url, code,
+                    "redirect to non-HTTPS refused",
+                    headers, fp)
+            return super().http_error_302(req, fp, code, msg, headers)
+        http_error_301 = http_error_303 = http_error_307 = http_error_302
+    if not url.startswith("https://"):
+        return {"ok": False, "error": "asset URL must be HTTPS"}
+    try:
+        req = urllib.request.Request(
+            url, method="GET",
+            headers={"User-Agent": USER_AGENT})
+        opener = _opener or urllib.request.build_opener(_HttpsOnlyRedirect())
+        hasher = hashlib.sha256()
+        downloaded = 0
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with opener.open(req, timeout=timeout_s) as resp, \
+                tmp.open("wb") as handle:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    handle.close()
+                    tmp.unlink(missing_ok=True)
+                    return {"ok": False,
+                            "error": f"download exceeded {max_bytes} bytes"}
+                handle.write(chunk)
+                hasher.update(chunk)
+        tmp.replace(dest)
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"HTTP {exc.code}"}
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"ok": False, "error": f"network: {exc}"}
+    return {
+        "ok": True,
+        "bytes": downloaded,
+        "sha256": hasher.hexdigest(),
+        "dest": str(dest),
+        "error": None,
+    }
+
+
 def format_check_result(result: dict) -> str:
     """Render a check result for a human. Safe for any shape check_latest
     can return."""

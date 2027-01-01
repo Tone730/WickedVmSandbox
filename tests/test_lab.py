@@ -3364,6 +3364,31 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.plugins, ["windows.info", "windows.pslist"])
         self.assertEqual(args.timeout, 120)
 
+    def test_audit_stats_parses(self):
+        args = self.parser.parse_args([
+            "audit-stats", "--action", "create",
+            "--since", "2027-01-01T08:00:00+00:00",
+            "--top", "20", "--json",
+        ])
+        self.assertEqual(args.command, "audit-stats")
+        self.assertEqual(args.top, 20)
+
+    def test_update_download_parses(self):
+        args = self.parser.parse_args([
+            "update", "--download", "--download-to", "/tmp/lab.exe",
+        ])
+        self.assertEqual(args.command, "update")
+        self.assertTrue(args.download)
+        self.assertEqual(args.download_to, Path("/tmp/lab.exe"))
+
+    def test_screenshot_diff_parses(self):
+        args = self.parser.parse_args([
+            "screenshot-diff", "/tmp/a.png", "/tmp/b.png", "/tmp/c.png",
+            "--json",
+        ])
+        self.assertEqual(args.command, "screenshot-diff")
+        self.assertEqual(len(args.paths), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
