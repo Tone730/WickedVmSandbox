@@ -22,7 +22,9 @@ $script:SandboxLabCommands = @(
     'tools', 'guide', 'pc', 'history', 'memscan', 'sinkhole', 'panel',
     'tune', 'audit', 'cape-submit', 'cape-submit-url', 'cape-status',
     'cape-report', 'cape-list', 'cape-summary', 'mcp-server',
-    'build-base', 'record-start', 'record-stop', 'export', 'metrics'
+    'build-base', 'record-start', 'record-stop', 'export', 'metrics',
+    'disk-peek', 'throttle', 'throttle-clear', 'guest-info', 'cpu-profile',
+    'list-snapshots', 'host-info'
 )
 
 $script:SandboxLabGlobalFlags = @(
