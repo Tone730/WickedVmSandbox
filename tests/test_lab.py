@@ -3319,6 +3319,34 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.run_b, "SL-run-2")
         self.assertTrue(args.json)
 
+    def test_audit_search_parses(self):
+        args = self.parser.parse_args([
+            "audit-search", "--action", "create", "--name", "SL-a",
+            "--since", "2027-01-01T08:00:00+00:00",
+            "--until", "2027-01-01T10:00:00+00:00",
+            "--limit", "50", "--json",
+        ])
+        self.assertEqual(args.command, "audit-search")
+        self.assertEqual(args.action, "create")
+        self.assertEqual(args.name, "SL-a")
+        self.assertEqual(args.limit, 50)
+
+    def test_audit_export_parses(self):
+        args = self.parser.parse_args([
+            "audit-export", "--out", "/tmp/audit.csv", "--fmt", "csv",
+        ])
+        self.assertEqual(args.command, "audit-export")
+        self.assertEqual(args.fmt, "csv")
+
+    def test_ioc_extract_parses(self):
+        args = self.parser.parse_args([
+            "ioc-extract", "/tmp/run.pcap", "--out", "/tmp/iocs.json",
+            "--fmt", "misp", "--info", "case-42 extraction",
+        ])
+        self.assertEqual(args.command, "ioc-extract")
+        self.assertEqual(args.fmt, "misp")
+        self.assertEqual(args.info, "case-42 extraction")
+
 
 if __name__ == "__main__":
     unittest.main()

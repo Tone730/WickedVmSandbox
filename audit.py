@@ -158,3 +158,139 @@ class AuditLog:
             if isinstance(record, dict):
                 records.append(record)
         return records
+
+    def iter_all(self):
+        """Yield every record in the log (and the .1 rotated tier)
+        oldest-first, one dict per line. Skips blank, non-JSON, and
+        non-object lines silently -- a torn write shouldn't make the
+        whole log unreadable.
+
+        Reads both the current log and the rotated .1 file so search
+        covers the whole visible history (older rotations are gone;
+        we keep one tier)."""
+        rotated = self.log_dir / (DEFAULT_LOG_NAME + ".1")
+        for path in (rotated, self.path):
+            if not path.exists():
+                continue
+            try:
+                text = path.read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    yield record
+
+    def search(self, action: str | None = None,
+               name: str | None = None,
+               since_utc: str | None = None,
+               until_utc: str | None = None,
+               limit: int = 1000) -> list[dict]:
+        """Filter audit records by action, by VM name, and/or by UTC
+        timestamp range. All filters are conjunctive (AND). Timestamps
+        are ISO 8601 strings compared lexicographically -- which works
+        for ISO 8601 by design. Returns up to ``limit`` records
+        newest-first.
+
+        None of the filters raise on a mismatch -- a records-present
+        query with a since-date in the future just returns an empty
+        list.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError(f"limit must be a non-negative int, got {limit!r}")
+        if limit == 0:
+            return []
+        limit = min(limit, _MAX_TAIL_LIMIT)
+        results: list[dict] = []
+        for record in self.iter_all():
+            if action is not None and record.get("action") != action:
+                continue
+            if name is not None and record.get("name") != name:
+                continue
+            ts = record.get("utc", "")
+            if since_utc is not None and ts < since_utc:
+                continue
+            if until_utc is not None and ts > until_utc:
+                continue
+            results.append(record)
+        # Newest-first
+        results.sort(key=lambda r: r.get("utc", ""), reverse=True)
+        return results[:limit]
+
+    def export_jsonl(self, dest: Path,
+                     action: str | None = None,
+                     name: str | None = None,
+                     since_utc: str | None = None,
+                     until_utc: str | None = None) -> dict:
+        """Export matching records to a JSONL file (one JSON object per
+        line). Same filters as ``search``; no limit because exports are
+        for archival/handoff, not for on-screen display.
+        """
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        count = 0
+        with dest.open("w", encoding="utf-8") as handle:
+            for record in self.iter_all():
+                if action is not None and record.get("action") != action:
+                    continue
+                if name is not None and record.get("name") != name:
+                    continue
+                ts = record.get("utc", "")
+                if since_utc is not None and ts < since_utc:
+                    continue
+                if until_utc is not None and ts > until_utc:
+                    continue
+                handle.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+                count += 1
+        return {"path": str(dest), "records": count}
+
+    def export_csv(self, dest: Path,
+                   action: str | None = None,
+                   name: str | None = None,
+                   since_utc: str | None = None,
+                   until_utc: str | None = None) -> dict:
+        """Export matching records to a CSV. Column set is the union
+        of every field that appears in any matched record, with
+        ``utc`` and ``action`` first (they're on every record). Nested
+        values are JSON-stringified in their cell."""
+        import csv as _csv
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        matched: list[dict] = []
+        for record in self.iter_all():
+            if action is not None and record.get("action") != action:
+                continue
+            if name is not None and record.get("name") != name:
+                continue
+            ts = record.get("utc", "")
+            if since_utc is not None and ts < since_utc:
+                continue
+            if until_utc is not None and ts > until_utc:
+                continue
+            matched.append(record)
+        all_keys: set[str] = set()
+        for record in matched:
+            all_keys.update(record.keys())
+        # Canonical fields first, then the rest alphabetically
+        ordered = ["utc", "action"] + sorted(
+            k for k in all_keys if k not in {"utc", "action"})
+        with dest.open("w", encoding="utf-8", newline="") as handle:
+            writer = _csv.DictWriter(handle, fieldnames=ordered,
+                                     extrasaction="ignore")
+            writer.writeheader()
+            for record in matched:
+                row = {}
+                for k in ordered:
+                    v = record.get(k, "")
+                    if isinstance(v, (dict, list, tuple)):
+                        v = json.dumps(v, sort_keys=True, default=str)
+                    row[k] = v
+                writer.writerow(row)
+        return {"path": str(dest), "records": len(matched),
+                "columns": ordered}

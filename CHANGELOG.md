@@ -1,5 +1,72 @@
 # Changelog
 
+## 1.12.0 — 2027-01-01
+
+**Docs sweep** to catch USER_GUIDE up with the 28 new commands added
+across 1.4.0 → 1.11.0 (before this, none were documented there),
+plus three more capabilities that fill real gaps.
+
+**Audit log gets real querying:**
+
+- `lab.py audit-search [--action X] [--name Y] [--since T] [--until T]
+  [--limit N] [--json]` — filter the audit log by action, by VM name,
+  and by UTC time range. All filters are conjunctive. Reads both the
+  current log AND the rotated `.1` tier so the visible history is
+  fully covered. Results newest-first.
+- `lab.py audit-export --out FILE --fmt jsonl|csv [filters...]` —
+  dump (filtered) records to JSONL or CSV for archival / handoff /
+  analysis in a spreadsheet. Format auto-inferred from filename.
+  CSV columns are the union of every field any matched record holds,
+  with `utc` and `action` always first.
+
+Previously `audit` only did tail (show recent N); these add the
+retrospective querying and export that any forensics workflow wants.
+
+**IOC extraction from pcaps:**
+
+- `lab.py ioc-extract <pcap> --out FILE --fmt misp|stix|suricata|flat
+  [--info TEXT]` — run a pcap through `pcap-summary` and export the
+  extracted IOCs (domains, IPs, hosts) in the requested format.
+  Covers:
+    - `misp` — MISP event JSON for direct import
+    - `stix` — STIX 2.1 bundle
+    - `suricata` — Suricata detection rules
+    - `flat` — plain host/domain list
+
+Pure-Python dispatch (pcap_summary + ioc_export modules that already
+shipped); no VBoxManage involved, so a remote analyst can run it
+against a pcap they received in a `repro` bundle without the
+hypervisor installed.
+
+**docs/USER_GUIDE.md — expanded surface section:**
+
+New section documenting every command added since 1.4.0, grouped by
+job it does:
+- Building a base VM unattended (`build-base`, `list-ostypes`,
+  `win11-preset`, `firmware`, `chipset`, `tpm`, `secure-boot`,
+  `boot-order`)
+- Evidence capture (`screenshot`, `screenshot-timelapse`,
+  `record-start`/`stop`, `memdump`, `disk-peek`, `guest-info`,
+  `metrics`)
+- Network isolation choices (`nat-network`, `dhcp-server`,
+  `hostonly`, `throttle`, `disk-throttle`)
+- Snapshot command family (`list-snapshots`, `snapshot-tree`,
+  `snapshot-delete`, `snapshot-rename`)
+- Cloning and case handoff (`clone-full`, `export`, `verify-ova`,
+  `import`, `repro`)
+- Audit log (`audit-search`, `audit-export`)
+- IOC extraction (`pcap-summary`, `ioc-extract`)
+- VM configuration (`vm-priority`, `cpu-profile`, `attach-empty-dvd`,
+  `vm-extra`, `vm-group`, `disk-compact`)
+- Comparative and workflow (`compare-runs`, `profile`, `host-info`)
+- Webhook notifications (Slack/Discord auto-format note)
+
+**Tests:** +15 new (11 audit-search/export + 4 argparse for the three
+new commands). Total **1017 tests passing** (up from 1002).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+95 → 98. Version 1.11.0 → 1.12.0.
+
 ## 1.11.0 — 2027-01-01
 
 Five more capabilities, guided by what real malware-analysis sandboxes

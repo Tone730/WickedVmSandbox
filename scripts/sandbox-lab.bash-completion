@@ -44,7 +44,8 @@ _sandbox_lab_complete() {
         disk-throttle-clear snapshot-delete snapshot-rename vm-extra \
         tpm secure-boot snapshot-tree attach-empty-dvd nat-network dhcp-server \
         repro import win11-preset clone-full hostonly profile \
-        screenshot screenshot-timelapse disk-compact vm-group compare-runs"
+        screenshot screenshot-timelapse disk-compact vm-group compare-runs \
+        audit-search audit-export ioc-extract"
 
     local global_flags="--config --dry-run --no-color --version --help"
 
