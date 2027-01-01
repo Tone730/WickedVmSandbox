@@ -10,9 +10,16 @@ or non-HTTPS URL: send() reports it as {"ok": False, ...} rather than
 raising, so a config mistake degrades to a warning, not a crashed run.
 Redirects are refused (the webhook URL often embeds a secret topic/token
 that must not be forwarded to another origin or downgraded to http).
+
+Slack and Discord receivers need JSON payloads rather than plain text
+(Slack wants ``{"text": "..."}``, Discord wants ``{"content": "..."}``).
+``send`` auto-detects these two hosts by URL and formats accordingly;
+explicit ``send_slack`` / ``send_discord`` helpers exist for callers that
+want to skip the autodetect.
 """
 from __future__ import annotations
 
+import json
 import math
 import urllib.error
 import urllib.request
@@ -92,27 +99,34 @@ def _sanitize_title_header(title: str) -> str:
     return (cleaned[:200] or "sandbox-lab notification")
 
 
-def send(webhook_url: str, title: str, message: str, timeout_s: int = DEFAULT_TIMEOUT_S) -> dict:
-    """Best-effort notification. Returns {"ok": bool, "error": str|None};
-    never raises -- including for an invalid (non-HTTPS, non-local) URL,
-    a bad timeout, or non-string title/message."""
+def _detect_target(webhook_url: str) -> str:
+    """Identify Slack/Discord webhooks by hostname. Falls through to
+    ``plain`` for everything else (ntfy.sh, generic webhook receivers).
+    Detection is purely hostname-based; the URL is still validated by
+    _require_https before we dispatch to a target-specific formatter."""
     try:
-        _require_https(webhook_url)
-    except NotifyError as exc:
-        return {"ok": False, "error": str(exc)}
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
-            or not math.isfinite(timeout_s) or timeout_s <= 0:
-        return {"ok": False, "error": f"invalid timeout: {timeout_s!r}"}
-    if not isinstance(title, str) or not isinstance(message, str):
-        return {"ok": False, "error": "title and message must be strings"}
-    body = f"{title}\n\n{message}".encode("utf-8", errors="replace")
+        host = (urlsplit(webhook_url).hostname or "").lower()
+    except (ValueError, TypeError):
+        return "plain"
+    if host.endswith("slack.com") or host == "hooks.slack.com":
+        return "slack"
+    if host.endswith("discord.com") or host == "discordapp.com" \
+            or host.endswith("discordapp.com"):
+        return "discord"
+    return "plain"
+
+
+def _post(webhook_url: str, body: bytes, content_type: str,
+          title: str, timeout_s: int) -> dict:
+    """Do the actual POST + redirect-free read. Shared by plain, Slack,
+    and Discord paths."""
     try:
         req = urllib.request.Request(
             webhook_url,
             data=body,
             method="POST",
             headers={
-                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Type": content_type,
                 "Title": _sanitize_title_header(title),
                 "User-Agent": "sandbox-lab-notify/1.0",
             },
@@ -126,3 +140,66 @@ def send(webhook_url: str, title: str, message: str, timeout_s: int = DEFAULT_TI
         return {"ok": False, "error": str(exc)}
     except Exception as exc:  # never-raises contract, last resort
         return {"ok": False, "error": f"error: {exc}"}
+
+
+def send(webhook_url: str, title: str, message: str,
+         timeout_s: int = DEFAULT_TIMEOUT_S,
+         target: str = "auto") -> dict:
+    """Best-effort notification. Returns {"ok": bool, "error": str|None};
+    never raises -- including for an invalid (non-HTTPS, non-local) URL,
+    a bad timeout, or non-string title/message.
+
+    ``target`` picks the payload format: ``auto`` (the default) detects
+    Slack and Discord from the URL hostname; ``slack`` / ``discord`` /
+    ``plain`` force one format regardless of URL. Plain is a
+    text/plain POST (what ntfy.sh and generic webhook receivers expect).
+    """
+    try:
+        _require_https(webhook_url)
+    except NotifyError as exc:
+        return {"ok": False, "error": str(exc)}
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) \
+            or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return {"ok": False, "error": f"invalid timeout: {timeout_s!r}"}
+    if not isinstance(title, str) or not isinstance(message, str):
+        return {"ok": False, "error": "title and message must be strings"}
+    if target not in ("auto", "plain", "slack", "discord"):
+        return {"ok": False,
+                "error": f"invalid target {target!r}; "
+                         "must be auto/plain/slack/discord"}
+    resolved = _detect_target(webhook_url) if target == "auto" else target
+    if resolved == "slack":
+        # Slack Incoming Webhook: {"text": "..."} + optional blocks.
+        # Block kit is overkill for a notification -- text + a bold title
+        # is the standard idiom.
+        payload = {"text": f"*{title}*\n{message}"}
+        body = json.dumps(payload).encode("utf-8")
+        return _post(webhook_url, body, "application/json", title, timeout_s)
+    if resolved == "discord":
+        # Discord webhook: {"content": "..."} (top-level text; max 2000
+        # chars). Title goes in bold markdown at the top of content.
+        MAX_DISCORD = 2000
+        combined = f"**{title}**\n{message}"
+        if len(combined) > MAX_DISCORD:
+            combined = combined[:MAX_DISCORD - 3] + "..."
+        payload = {"content": combined}
+        body = json.dumps(payload).encode("utf-8")
+        return _post(webhook_url, body, "application/json", title, timeout_s)
+    # Plain: text/plain POST, as before.
+    body = f"{title}\n\n{message}".encode("utf-8", errors="replace")
+    return _post(webhook_url, body, "text/plain; charset=utf-8",
+                 title, timeout_s)
+
+
+def send_slack(webhook_url: str, title: str, message: str,
+               timeout_s: int = DEFAULT_TIMEOUT_S) -> dict:
+    """Explicit Slack-format send. Useful when the URL does not match
+    slack.com (e.g. an internal proxy to a Slack webhook)."""
+    return send(webhook_url, title, message, timeout_s, target="slack")
+
+
+def send_discord(webhook_url: str, title: str, message: str,
+                 timeout_s: int = DEFAULT_TIMEOUT_S) -> dict:
+    """Explicit Discord-format send. Useful when the URL does not match
+    discord.com (e.g. an internal proxy to a Discord webhook)."""
+    return send(webhook_url, title, message, timeout_s, target="discord")
