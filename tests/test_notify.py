@@ -53,5 +53,93 @@ class SendTests(unittest.TestCase):
             self.assertIn("connection refused", result["error"])
 
 
+class SlackDiscordFormatTests(unittest.TestCase):
+    """Slack and Discord webhooks need JSON payloads, not plain text;
+    auto-detect picks them up by URL hostname."""
+
+    def _capture_post(self):
+        captured = {}
+
+        def fake_open(req, _timeout):
+            captured["url"] = req.full_url
+            captured["body"] = req.data
+            captured["content_type"] = req.headers.get("Content-type")
+            return FakeResponse()
+
+        return captured, fake_open
+
+    def test_auto_detects_slack_webhook_as_json(self):
+        import json as _json
+        from notify import send
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            result = send("https://hooks.slack.com/services/T/B/x",
+                          "Run done", "Verdict: SUSPICIOUS")
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["content_type"], "application/json")
+        payload = _json.loads(captured["body"])
+        self.assertIn("text", payload)
+        self.assertIn("Run done", payload["text"])
+        self.assertIn("Verdict: SUSPICIOUS", payload["text"])
+
+    def test_auto_detects_discord_webhook_as_json(self):
+        import json as _json
+        from notify import send
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            result = send("https://discord.com/api/webhooks/123/abc",
+                          "Run done", "Verdict: MALICIOUS")
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["content_type"], "application/json")
+        payload = _json.loads(captured["body"])
+        self.assertIn("content", payload)
+        self.assertIn("Run done", payload["content"])
+
+    def test_plain_when_not_slack_or_discord(self):
+        from notify import send
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            result = send("https://ntfy.sh/my-topic", "T", "M")
+        self.assertTrue(result["ok"])
+        self.assertTrue(captured["content_type"].startswith("text/plain"))
+
+    def test_explicit_target_plain_overrides_detection(self):
+        from notify import send
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            result = send("https://hooks.slack.com/x", "T", "M", target="plain")
+        self.assertTrue(result["ok"])
+        # forced plain: text/plain content-type even though URL is Slack
+        self.assertTrue(captured["content_type"].startswith("text/plain"))
+
+    def test_invalid_target_reports_error(self):
+        from notify import send
+        result = send("https://ntfy.sh/x", "T", "M", target="telegram")
+        self.assertFalse(result["ok"])
+        self.assertIn("invalid target", result["error"])
+
+    def test_send_slack_helper(self):
+        import json as _json
+        from notify import send_slack
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            # Use a non-slack.com URL to prove send_slack forces format
+            result = send_slack("https://proxy.corp.example/slack", "T", "M")
+        self.assertTrue(result["ok"])
+        payload = _json.loads(captured["body"])
+        self.assertIn("text", payload)
+
+    def test_send_discord_helper_truncates_to_2000_chars(self):
+        import json as _json
+        from notify import send_discord
+        captured, fake_open = self._capture_post()
+        with patch("notify._open_no_redirect", side_effect=fake_open):
+            result = send_discord("https://discord.com/api/webhooks/x",
+                                  "T", "x" * 5000)
+        self.assertTrue(result["ok"])
+        payload = _json.loads(captured["body"])
+        self.assertLessEqual(len(payload["content"]), 2000)
+
+
 if __name__ == "__main__":
     unittest.main()

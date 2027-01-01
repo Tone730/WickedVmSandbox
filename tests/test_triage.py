@@ -7,6 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from triage import (
     TriageError, compute_hashes, extract_indicators, parse_pe_overview,
+    parse_elf_overview, parse_macho_overview,
     shannon_entropy, sniff_file_type, triage_file,
 )
 
@@ -148,6 +149,208 @@ class ParsePeOverviewTests(unittest.TestCase):
             self.assertEqual(result["pe"]["imported_dlls"], ["KERNEL32.DLL"])
             self.assertIn("hashes", result)
             self.assertIn("sha256", result["hashes"])
+
+
+def _build_minimal_elf64(needed_libs=()):
+    """Build a minimal valid ELF64 little-endian with one section
+    (.shstrtab) and optionally a .dynamic + .dynstr describing
+    DT_NEEDED entries."""
+    import struct as _s
+    # Layout: [EHDR=64][.dynstr][.dynamic][.shstrtab][section headers]
+    # Build .dynstr: b"\x00lib1.so\x00lib2.so\x00"
+    dynstr_entries = [b""]  # index 0 = empty string
+    offsets = {}
+    for lib in needed_libs:
+        offsets[lib] = sum(len(e) + 1 for e in dynstr_entries)
+        dynstr_entries.append(lib.encode())
+    dynstr = b"\x00".join(dynstr_entries) + b"\x00"
+    # Build .dynamic: DT_NEEDED entries + DT_NULL
+    dynamic = b""
+    for lib in needed_libs:
+        dynamic += _s.pack("<qQ", 1, offsets[lib])  # DT_NEEDED=1
+    dynamic += _s.pack("<qQ", 0, 0)  # DT_NULL
+    # Build .shstrtab: null-terminated section names
+    shstr_map = {}
+    shstr = b"\x00"
+    for name in (".dynstr", ".dynamic", ".shstrtab"):
+        shstr_map[name] = len(shstr)
+        shstr += name.encode() + b"\x00"
+    # Layout offsets
+    ehdr_size = 64
+    dynstr_off = ehdr_size
+    dynamic_off = dynstr_off + len(dynstr)
+    shstrtab_off = dynamic_off + len(dynamic)
+    shoff = shstrtab_off + len(shstr)
+    # Section headers: 4 sections (null + 3 real), 64 bytes each
+    SHT_STRTAB = 3
+    SHT_DYNAMIC = 6
+    sh_null = _s.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_dynstr = _s.pack("<IIQQQQIIQQ", shstr_map[".dynstr"], SHT_STRTAB, 0, 0,
+                        dynstr_off, len(dynstr), 0, 0, 1, 0)
+    sh_dynamic = _s.pack("<IIQQQQIIQQ", shstr_map[".dynamic"], SHT_DYNAMIC, 0, 0,
+                         dynamic_off, len(dynamic), 1, 0, 8, 16)
+    sh_shstr = _s.pack("<IIQQQQIIQQ", shstr_map[".shstrtab"], SHT_STRTAB, 0, 0,
+                       shstrtab_off, len(shstr), 0, 0, 1, 0)
+    section_hdrs = sh_null + sh_dynstr + sh_dynamic + sh_shstr
+    # ELF header: EI_NIDENT(16) + e_type..e_shstrndx
+    e_ident = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8  # 64-bit LE SYSV
+    ehdr = e_ident + _s.pack(
+        "<HHIQQQIHHHHHH",
+        3,    # e_type = ET_DYN
+        62,   # e_machine = x86_64
+        1,    # e_version
+        0,    # e_entry
+        0,    # e_phoff
+        shoff,  # e_shoff
+        0,    # e_flags
+        ehdr_size,  # e_ehsize
+        0, 0,  # e_phentsize, e_phnum
+        64,   # e_shentsize
+        4,    # e_shnum
+        3,    # e_shstrndx (index of .shstrtab)
+    )
+    return ehdr + dynstr + dynamic + shstr + section_hdrs
+
+
+class ParseElfOverviewTests(unittest.TestCase):
+    def test_non_elf_returns_none(self):
+        self.assertIsNone(parse_elf_overview(b"not an elf"))
+
+    def test_rejects_too_short(self):
+        self.assertIsNone(parse_elf_overview(b"\x7fELF" + b"\x00" * 20))
+
+    def test_parses_elf64_header(self):
+        overview = parse_elf_overview(_build_minimal_elf64())
+        self.assertIsNotNone(overview)
+        self.assertEqual(overview["ei_class"], "ELF64")
+        self.assertEqual(overview["ei_data"], "little")
+        self.assertEqual(overview["machine"], "x86_64")
+        self.assertEqual(overview["type"], "dyn")
+
+    def test_pulls_needed_libraries_from_dynamic(self):
+        overview = parse_elf_overview(_build_minimal_elf64(
+            needed_libs=("libc.so.6", "libpthread.so.0")))
+        self.assertEqual(
+            overview["needed"], ["libc.so.6", "libpthread.so.0"])
+
+    def test_section_names_resolved(self):
+        overview = parse_elf_overview(_build_minimal_elf64())
+        names = [s["name"] for s in overview["sections"]]
+        self.assertIn(".dynstr", names)
+        self.assertIn(".dynamic", names)
+        self.assertIn(".shstrtab", names)
+
+    def test_unknown_ei_class_returns_parse_error(self):
+        bad = b"\x7fELF\x09\x01\x01\x00" + b"\x00" * 56  # ei_class=9
+        overview = parse_elf_overview(bad)
+        self.assertIn("parse_error", overview)
+
+
+def _build_minimal_macho64(dylibs=()):
+    """Build a minimal valid Mach-O 64-bit little-endian binary with
+    one __TEXT segment and optional LC_LOAD_DYLIB entries."""
+    import struct as _s
+    # mach_header_64 (32 bytes): magic, cputype, cpusubtype, filetype,
+    # ncmds, sizeofcmds, flags, reserved
+    load_cmds = b""
+    # LC_SEGMENT_64 for __TEXT (72-byte header, no sections)
+    seg_cmd = _s.pack(
+        "<II16sQQQQIIII",
+        _s.unpack("<I", b"\x19\x00\x00\x00")[0],  # LC_SEGMENT_64 = 0x19
+        72,                                        # cmdsize
+        b"__TEXT\x00" + b"\x00" * 9,               # segname (16 bytes)
+        0, 4096, 0, 4096,                          # vmaddr, vmsize, fileoff, filesize
+        7, 5, 0, 0,                                # maxprot, initprot, nsects, flags
+    )
+    load_cmds += seg_cmd
+    for name in dylibs:
+        name_b = name.encode() + b"\x00"
+        # Pad to 8-byte alignment
+        pad = (-len(name_b)) % 8
+        cmdsize = 24 + len(name_b) + pad
+        cmd = _s.pack(
+            "<IIIIII",
+            0x0c,           # LC_LOAD_DYLIB
+            cmdsize,
+            24,             # name offset
+            0, 0x00010000, 0x00010000,  # timestamp, current_version, compat_version
+        ) + name_b + (b"\x00" * pad)
+        load_cmds += cmd
+    ncmds = 1 + len(dylibs)
+    hdr = _s.pack(
+        "<IIIIIIII",
+        0xfeedfacf,   # MH_MAGIC_64 LE reads as cf fa ed fe
+        0x01000007,   # CPU_TYPE_X86_64
+        3,            # cpusubtype
+        2,            # filetype = MH_EXECUTE
+        ncmds,
+        len(load_cmds),
+        0x00200085,   # flags
+        0,            # reserved
+    )
+    return hdr + load_cmds
+
+
+class ParseMachoOverviewTests(unittest.TestCase):
+    def test_non_macho_returns_none(self):
+        self.assertIsNone(parse_macho_overview(b"not a mach-o at all"))
+
+    def test_parses_thin_64_le(self):
+        overview = parse_macho_overview(_build_minimal_macho64())
+        self.assertIsNotNone(overview)
+        self.assertEqual(overview["bits"], 64)
+        self.assertEqual(overview["endian"], "little")
+        self.assertEqual(overview["cpu"], "x86_64")
+        self.assertEqual(overview["filetype"], "execute")
+
+    def test_pulls_dylibs(self):
+        overview = parse_macho_overview(_build_minimal_macho64(
+            dylibs=("/usr/lib/libSystem.B.dylib",
+                    "/System/Library/Frameworks/Cocoa.framework/Cocoa")))
+        self.assertEqual(len(overview["dylibs"]), 2)
+        self.assertIn("/usr/lib/libSystem.B.dylib", overview["dylibs"])
+
+    def test_reports_text_segment(self):
+        overview = parse_macho_overview(_build_minimal_macho64())
+        segnames = [s["segname"] for s in overview["segments"]]
+        self.assertIn("__TEXT", segnames)
+
+    def test_fat_binary_header_seen(self):
+        import struct as _s
+        # FAT with 1 slice at offset 4096, containing a tiny Mach-O64.
+        slice_bytes = _build_minimal_macho64()
+        fat = b"\xca\xfe\xba\xbe" + _s.pack(">I", 1)
+        fat += _s.pack(">IIIII", 0x01000007, 3, 4096, len(slice_bytes), 12)
+        fat += b"\x00" * (4096 - len(fat)) + slice_bytes
+        overview = parse_macho_overview(fat)
+        self.assertEqual(overview["fat_arch_count"], 1)
+        self.assertEqual(overview["cpu"], "x86_64")
+
+
+class TriageFileDispatchTests(unittest.TestCase):
+    """triage_file picks the right parser based on sniffed_type."""
+
+    def test_elf_sample_gets_elf_overview(self):
+        import struct as _s
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "a.out"
+            sample.write_bytes(_build_minimal_elf64(
+                needed_libs=("libc.so.6",)))
+            result = triage_file(sample)
+            self.assertIn("elf", result)
+            self.assertEqual(result["elf"]["machine"], "x86_64")
+            self.assertEqual(result["elf"]["needed"], ["libc.so.6"])
+            self.assertNotIn("pe", result)
+
+    def test_macho_sample_gets_macho_overview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "bin"
+            sample.write_bytes(_build_minimal_macho64(
+                dylibs=("/usr/lib/libSystem.B.dylib",)))
+            result = triage_file(sample)
+            self.assertIn("macho", result)
+            self.assertEqual(result["macho"]["cpu"], "x86_64")
+            self.assertNotIn("pe", result)
 
 
 if __name__ == "__main__":

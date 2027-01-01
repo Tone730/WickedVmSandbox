@@ -33,8 +33,10 @@ MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"PK\x03\x04", "zip_or_office_or_jar"),
     (b"%PDF", "pdf"),
     (b"\xca\xfe\xba\xbe", "mach_o_fat_or_java_class"),
-    (b"\xfe\xed\xfa\xce", "mach_o_32"),
-    (b"\xfe\xed\xfa\xcf", "mach_o_64"),
+    (b"\xfe\xed\xfa\xce", "mach_o_32"),     # big-endian 32-bit
+    (b"\xce\xfa\xed\xfe", "mach_o_32"),     # little-endian 32-bit (x86)
+    (b"\xfe\xed\xfa\xcf", "mach_o_64"),     # big-endian 64-bit
+    (b"\xcf\xfa\xed\xfe", "mach_o_64"),     # little-endian 64-bit (x86_64, arm64)
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole_legacy_office"),
     (b"#!", "script_shebang"),
     (b"\x1f\x8b", "gzip"),
@@ -276,6 +278,317 @@ def parse_pe_overview(data: bytes) -> dict | None:
         return {"parse_error": f"PE header parse failed: {exc}"}
 
 
+# ELF machine-ID and OSABI tables (subset: the common ones; unknowns
+# fall through as their numeric id). See System V ABI / elf.h.
+_ELF_MACHINES: dict[int, str] = {
+    0: "none", 2: "sparc", 3: "i386", 4: "m68k", 7: "i860",
+    8: "mips", 18: "sparc32plus", 20: "ppc", 21: "ppc64", 22: "s390",
+    40: "arm", 42: "sh", 43: "sparcv9", 50: "ia64", 62: "x86_64",
+    183: "aarch64", 243: "riscv",
+}
+_ELF_OSABI: dict[int, str] = {
+    0: "sysv", 1: "hpux", 2: "netbsd", 3: "linux", 6: "solaris",
+    7: "aix", 9: "freebsd", 12: "openbsd", 13: "arm_eabi",
+}
+_ELF_TYPE: dict[int, str] = {
+    0: "none", 1: "rel", 2: "exec", 3: "dyn", 4: "core",
+}
+
+
+def parse_elf_overview(data: bytes) -> dict | None:
+    """Lightweight, dependency-free ELF header reader: identifies 32/64-bit
+    and endianness, reads the ELF header, walks the section table to report
+    sections (with per-section entropy), and pulls DT_NEEDED entries out of
+    .dynamic so we surface what shared libraries this binary wants at load
+    time. Returns None if this isn't an ELF.
+
+    Mirrors ``parse_pe_overview``'s shape (name, entropy, size per section;
+    top-level imported-library list) so triage HTML/JSON rendering stays
+    uniform across PE and ELF samples. Deliberately NOT a full ELF
+    parser -- no relocations, no DWARF, no symbol resolution -- just the
+    same "is this packed? what does it link against?" signal PE gets.
+    """
+    if not data.startswith(b"\x7fELF") or len(data) < 52:
+        return None
+    try:
+        ei_class = data[4]   # 1=ELF32, 2=ELF64
+        ei_data = data[5]    # 1=little, 2=big
+        ei_osabi = data[7]
+        if ei_class not in (1, 2) or ei_data not in (1, 2):
+            return {"parse_error": f"unknown ei_class={ei_class} ei_data={ei_data}"}
+        endian = "<" if ei_data == 1 else ">"
+        is_64 = ei_class == 2
+        # Header layout is different sizes for 32 vs 64 bit.
+        if is_64:
+            # e_type H, e_machine H, e_version I, e_entry Q, e_phoff Q,
+            # e_shoff Q, e_flags I, e_ehsize H, e_phentsize H, e_phnum H,
+            # e_shentsize H, e_shnum H, e_shstrndx H
+            if len(data) < 64:
+                return {"parse_error": "truncated ELF64 header"}
+            (e_type, e_machine, _e_version, e_entry, _e_phoff, e_shoff,
+             _e_flags, _e_ehsize, _e_phentsize, _e_phnum, e_shentsize,
+             e_shnum, e_shstrndx) = struct.unpack_from(
+                f"{endian}HHIQQQIHHHHHH", data, 16)
+        else:
+            if len(data) < 52:
+                return {"parse_error": "truncated ELF32 header"}
+            (e_type, e_machine, _e_version, e_entry, _e_phoff, e_shoff,
+             _e_flags, _e_ehsize, _e_phentsize, _e_phnum, e_shentsize,
+             e_shnum, e_shstrndx) = struct.unpack_from(
+                f"{endian}HHIIIIIHHHHHH", data, 16)
+        sections: list[dict] = []
+        shstrtab_data = b""
+        # Section header table: e_shoff + e_shnum * e_shentsize
+        if e_shoff and e_shnum and e_shentsize:
+            # First pass: locate .shstrtab (index e_shstrndx) so section names
+            # resolve. Same shape whether 32 or 64 bit -- sh_offset/sh_size
+            # are at different byte offsets but both within the sh header.
+            if e_shstrndx < e_shnum:
+                sh_base = e_shoff + e_shstrndx * e_shentsize
+                if sh_base + e_shentsize <= len(data):
+                    if is_64:
+                        _n, _t, _fl, _a, sh_off, sh_size = struct.unpack_from(
+                            f"{endian}IIQQQQ", data, sh_base)
+                    else:
+                        _n, _t, _fl, _a, sh_off, sh_size = struct.unpack_from(
+                            f"{endian}IIIIII", data, sh_base)
+                    if sh_off and sh_off + sh_size <= len(data):
+                        shstrtab_data = data[sh_off:sh_off + sh_size]
+            # Second pass: enumerate sections (capped, same sanity bound
+            # as the PE parser).
+            for i in range(min(e_shnum, 96)):
+                sh_base = e_shoff + i * e_shentsize
+                if sh_base + e_shentsize > len(data):
+                    break
+                if is_64:
+                    sh_name, sh_type, sh_flags, _sh_addr, sh_off, sh_size = \
+                        struct.unpack_from(f"{endian}IIQQQQ", data, sh_base)
+                else:
+                    sh_name, sh_type, sh_flags, _sh_addr, sh_off, sh_size = \
+                        struct.unpack_from(f"{endian}IIIIII", data, sh_base)
+                name = "?"
+                if shstrtab_data and sh_name < len(shstrtab_data):
+                    end = shstrtab_data.find(b"\x00", sh_name)
+                    if end != -1:
+                        name = shstrtab_data[sh_name:end].decode(
+                            "latin1", errors="replace")
+                section_bytes = (
+                    data[sh_off:sh_off + sh_size]
+                    if sh_off and sh_type != 8 else b"")  # SHT_NOBITS=8
+                sections.append({
+                    "name": name,
+                    "type": sh_type,
+                    "flags": sh_flags,
+                    "offset": sh_off,
+                    "size": sh_size,
+                    "entropy": round(shannon_entropy(section_bytes), 3)
+                    if section_bytes else 0.0,
+                })
+        # Walk .dynstr + .dynamic to pull DT_NEEDED (imported shared
+        # libraries). DT_NEEDED=1; d_un points into .dynstr as an offset.
+        needed: list[str] = []
+        dynamic_section = next(
+            (s for s in sections if s["name"] == ".dynamic"), None)
+        dynstr_section = next(
+            (s for s in sections if s["name"] == ".dynstr"), None)
+        if dynamic_section and dynstr_section:
+            dyn_off = dynamic_section["offset"]
+            dyn_size = dynamic_section["size"]
+            dynstr_off = dynstr_section["offset"]
+            dynstr_size = dynstr_section["size"]
+            entry_fmt = f"{endian}qQ" if is_64 else f"{endian}iI"
+            entry_size = struct.calcsize(entry_fmt)
+            pos = dyn_off
+            end = min(dyn_off + dyn_size, len(data))
+            dynstr = data[dynstr_off:dynstr_off + dynstr_size]
+            while pos + entry_size <= end:
+                d_tag, d_val = struct.unpack_from(entry_fmt, data, pos)
+                pos += entry_size
+                if d_tag == 0:  # DT_NULL terminator
+                    break
+                if d_tag == 1 and d_val < len(dynstr):  # DT_NEEDED
+                    nend = dynstr.find(b"\x00", d_val)
+                    if nend != -1:
+                        needed.append(dynstr[d_val:nend].decode(
+                            "latin1", errors="replace"))
+        return {
+            "ei_class": "ELF64" if is_64 else "ELF32",
+            "ei_data": "little" if ei_data == 1 else "big",
+            "osabi": _ELF_OSABI.get(ei_osabi, f"unknown({ei_osabi})"),
+            "type": _ELF_TYPE.get(e_type, f"unknown({e_type})"),
+            "machine": _ELF_MACHINES.get(e_machine, f"unknown({e_machine})"),
+            "entry_point": e_entry,
+            "sections": sections,
+            "needed": sorted(set(needed)),
+        }
+    except struct.error as exc:
+        return {"parse_error": f"ELF header parse failed: {exc}"}
+
+
+# Mach-O subset: the common CPU types and file types; others fall through
+# as numeric ids. See mach/machine.h and mach-o/loader.h.
+_MACHO_CPUS: dict[int, str] = {
+    7: "x86", 0x01000007: "x86_64",
+    12: "arm", 0x0100000c: "arm64",
+    14: "sparc", 18: "powerpc", 0x01000012: "powerpc64",
+}
+_MACHO_FILETYPES: dict[int, str] = {
+    1: "object", 2: "execute", 3: "fvmlib", 4: "core", 5: "preload",
+    6: "dylib", 7: "dylinker", 8: "bundle", 9: "dylib_stub",
+    10: "dsym", 11: "kext_bundle",
+}
+# Load-command constants (subset of what we surface)
+_LC_SEGMENT = 0x01
+_LC_SEGMENT_64 = 0x19
+_LC_LOAD_DYLIB = 0x0c
+_LC_LOAD_WEAK_DYLIB = 0x80000018
+_LC_REEXPORT_DYLIB = 0x8000001f
+
+
+def parse_macho_overview(data: bytes) -> dict | None:
+    """Lightweight, dependency-free Mach-O header reader: recognizes FAT
+    and thin binaries (32/64-bit, either endian), walks load commands to
+    report segments/sections with entropy, and pulls LC_LOAD_DYLIB entries
+    as the imported-libraries list. Returns None if this isn't a Mach-O.
+
+    For a FAT binary we parse the first architecture slice -- reporting
+    all slices individually is possible but adds a lot of noise for the
+    "is this sample suspicious" decision this file is here to inform.
+    The ``fat_arch_count`` field surfaces that there are more slices.
+    """
+    if len(data) < 28:
+        return None
+    magic = data[:4]
+    fat_arch_count = 0
+    slice_offset = 0
+    # FAT binary: parse fat_header (big-endian), then recurse into the
+    # first slice's offset.
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        # We match only on ca fe ba be (big-endian, which is the format
+        # `file` reports as "Mach-O universal binary"). The big-endian
+        # magic is universal here; 0xbebafeca is Java class files
+        # (filtered above in sniff_file_type) but also valid as a
+        # little-endian FAT header, which exists but is rare.
+        try:
+            nfat, = struct.unpack_from(">I", data, 4)
+            if nfat > 0 and nfat < 32:  # sanity
+                fat_arch_count = nfat
+                # fat_arch: cputype, cpusubtype, offset, size, align (5x uint32)
+                if 8 + 20 <= len(data):
+                    _ct, _cs, slice_offset, _sz, _al = struct.unpack_from(
+                        ">IIIII", data, 8)
+        except struct.error:
+            return {"parse_error": "FAT header parse failed"}
+        if slice_offset >= len(data):
+            return {
+                "fat_arch_count": fat_arch_count,
+                "parse_error": "FAT slice offset outside file",
+            }
+        data = data[slice_offset:]
+        if len(data) < 28:
+            return {"fat_arch_count": fat_arch_count,
+                    "parse_error": "FAT slice truncated"}
+        magic = data[:4]
+    endian, is_64 = None, None
+    if magic == b"\xfe\xed\xfa\xce":
+        endian, is_64 = ">", False
+    elif magic == b"\xce\xfa\xed\xfe":
+        endian, is_64 = "<", False
+    elif magic == b"\xfe\xed\xfa\xcf":
+        endian, is_64 = ">", True
+    elif magic == b"\xcf\xfa\xed\xfe":
+        endian, is_64 = "<", True
+    else:
+        return None
+    try:
+        # mach_header: magic I, cputype I, cpusubtype I, filetype I,
+        # ncmds I, sizeofcmds I, flags I (+ reserved I for 64-bit)
+        hdr_size = 32 if is_64 else 28
+        if len(data) < hdr_size:
+            return {"parse_error": "truncated Mach-O header"}
+        _magic, cputype, _cpusubtype, filetype, ncmds, _sizeofcmds, flags = \
+            struct.unpack_from(f"{endian}IIIIIII", data, 0)
+        pos = hdr_size
+        segments: list[dict] = []
+        dylibs: list[str] = []
+        entry_point = 0
+        # Walk load commands; cap iterations to sanity bound
+        for _ in range(min(ncmds, 512)):
+            if pos + 8 > len(data):
+                break
+            cmd, cmdsize = struct.unpack_from(f"{endian}II", data, pos)
+            if cmdsize < 8 or pos + cmdsize > len(data):
+                break
+            body = data[pos:pos + cmdsize]
+            if cmd == _LC_SEGMENT or cmd == _LC_SEGMENT_64:
+                # segment_command(_64):
+                #   cmd, cmdsize, segname[16], vmaddr, vmsize, fileoff,
+                #   filesize, maxprot, initprot, nsects, flags
+                # sizes differ 32/64 for the address/size fields
+                try:
+                    if cmd == _LC_SEGMENT_64:
+                        name_b = body[8:24]
+                        _vmaddr, _vmsize, fileoff, filesize = \
+                            struct.unpack_from(f"{endian}QQQQ", body, 24)
+                    else:
+                        name_b = body[8:24]
+                        _vmaddr, _vmsize, fileoff, filesize = \
+                            struct.unpack_from(f"{endian}IIII", body, 24)
+                    segname = name_b.rstrip(b"\x00").decode(
+                        "latin1", errors="replace")
+                    section_bytes = (
+                        data[fileoff:fileoff + filesize]
+                        if fileoff and filesize and
+                        fileoff + filesize <= len(data) else b"")
+                    segments.append({
+                        "segname": segname,
+                        "offset": fileoff,
+                        "size": filesize,
+                        "entropy": round(shannon_entropy(section_bytes), 3)
+                        if section_bytes else 0.0,
+                    })
+                except struct.error:
+                    pass
+            elif cmd in (_LC_LOAD_DYLIB, _LC_LOAD_WEAK_DYLIB,
+                         _LC_REEXPORT_DYLIB):
+                # dylib_command: cmd, cmdsize, dylib_name offset (I),
+                # timestamp, current_version, compat_version
+                try:
+                    (_, _, name_off) = struct.unpack_from(
+                        f"{endian}III", body, 0)
+                    end = body.find(b"\x00", name_off)
+                    if end != -1:
+                        dylibs.append(body[name_off:end].decode(
+                            "latin1", errors="replace"))
+                except struct.error:
+                    pass
+            elif cmd == 0x80000028:  # LC_MAIN: sets entry point
+                try:
+                    (_, _, entry, _stacksize) = struct.unpack_from(
+                        f"{endian}IIQQ", body, 0)
+                    entry_point = entry
+                except struct.error:
+                    pass
+            pos += cmdsize
+        result = {
+            "bits": 64 if is_64 else 32,
+            "endian": "little" if endian == "<" else "big",
+            "cpu": _MACHO_CPUS.get(cputype, f"unknown({cputype})"),
+            "filetype": _MACHO_FILETYPES.get(filetype, f"unknown({filetype})"),
+            "flags": flags,
+            "ncmds": ncmds,
+            "entry_point": entry_point,
+            "segments": segments,
+            "dylibs": sorted(set(dylibs)),
+        }
+        if fat_arch_count:
+            result["fat_arch_count"] = fat_arch_count
+            result["fat_slice_offset"] = slice_offset
+        return result
+    except struct.error as exc:
+        return {"parse_error": f"Mach-O header parse failed: {exc}"}
+
+
 def resolve_yara() -> str | None:
     return shutil.which("yara")
 
@@ -355,6 +668,17 @@ def triage_file(file_path: Path, yara_rules_dir: Path | None = None,
         pe_overview = parse_pe_overview(sample)
         if pe_overview is not None:
             result["pe"] = pe_overview
+    elif sniffed_type == "elf":
+        elf_overview = parse_elf_overview(sample)
+        if elf_overview is not None:
+            result["elf"] = elf_overview
+    elif sniffed_type in ("mach_o_32", "mach_o_64",
+                          "mach_o_fat_or_java_class"):
+        # The FAT/Java-class magic is ambiguous; parse_macho_overview
+        # returns None for Java class files (no Mach-O header at slice 0).
+        macho_overview = parse_macho_overview(sample)
+        if macho_overview is not None:
+            result["macho"] = macho_overview
 
     # Layered built-in detection rules (detection.py): PE structure,
     # dangerous API/string combos, script analysis, container listing,
