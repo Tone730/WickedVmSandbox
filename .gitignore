@@ -38,3 +38,6 @@ dashboard.html
 !quarantine/.gitkeep
 !reports/.gitkeep
 !config.example.json
+
+# Runtime named-profile store (created by `profile save`).
+profiles.json
