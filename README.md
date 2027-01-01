@@ -6,6 +6,10 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![no runtime deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen)](#)
 
+**Ready to use.** One dependency: VirtualBox. `python3 lab.py preflight`
+tells you if you're good to go. `python3 lab.py update` tells you when
+a newer version drops.
+
 A small, dependency-free controller for disposable **real** VirtualBox VMs
 (actual Windows / Linux desktops you can log into — see
 [docs/HOW_IT_RUNS_VMS.md](docs/HOW_IT_RUNS_VMS.md) for the end-to-end
@@ -35,7 +39,7 @@ for `lab.exe` (Windows) / `lab-linux-x86_64` / `lab-macos-arm64`. Drop it in
 a folder, `lab.exe setup`, and you're running. Full install walkthrough in
 [INSTALL.md](INSTALL.md).
 
-**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.15.0 (`lab.py --version`), 108 subcommands.
+**Running from source?** Start with the beginner [docs/USER_GUIDE.md](docs/USER_GUIDE.md) (install → base VM → check/run → PC mode → troubleshooting), or run `python3 lab.py guide`. Then `python3 lab.py setup` and [docs/QUICKSTART.md](docs/QUICKSTART.md) for a ten-minute walkthrough, or `lab.py menu` for an interactive, categorized menu (it lists `check`/`run`/`pcap-summary` first; `mcp-server` and `menu` itself are the only subcommands not in it). Want to drive this from Claude Desktop or Claude Code instead of the terminal? See [docs/MCP.md](docs/MCP.md). Current version: 1.16.0 (`lab.py --version`), 108 subcommands.
 
 ## Test a file: `check` first, then `run`
 
