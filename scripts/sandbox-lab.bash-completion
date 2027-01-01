@@ -48,7 +48,8 @@ _sandbox_lab_complete() {
         audit-search audit-export ioc-extract update volatility \
         audit-stats screenshot-diff \
         shell guest-exec guest-copy-to guest-copy-from bulk-run \
-        preflight vm-reset"
+        preflight vm-reset \
+        strings hexdump entropy-map share guest-install"
 
     local global_flags="--config --dry-run --no-color --version --help"
 

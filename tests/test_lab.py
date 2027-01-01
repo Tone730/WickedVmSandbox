@@ -3541,6 +3541,48 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertTrue(args.headless)
         self.assertTrue(args.hard)
 
+    def test_strings_parses(self):
+        args = self.parser.parse_args([
+            "strings", "/tmp/x.bin", "--min-length", "8",
+            "--encoding", "utf-16le", "--json",
+        ])
+        self.assertEqual(args.command, "strings")
+        self.assertEqual(args.min_length, 8)
+        self.assertEqual(args.encoding, "utf-16le")
+
+    def test_hexdump_parses(self):
+        args = self.parser.parse_args([
+            "hexdump", "/tmp/x.bin",
+            "--offset", "0x1be", "--length", "64", "--width", "32",
+        ])
+        self.assertEqual(args.command, "hexdump")
+        self.assertEqual(args.offset, 0x1be)
+        self.assertEqual(args.width, 32)
+
+    def test_entropy_map_parses(self):
+        args = self.parser.parse_args([
+            "entropy-map", "/tmp/x.bin", "--block-size", "1024", "--json",
+        ])
+        self.assertEqual(args.command, "entropy-map")
+        self.assertEqual(args.block_size, 1024)
+
+    def test_share_parses(self):
+        args = self.parser.parse_args([
+            "share", "/tmp/report.html",
+            "--yes-upload-to-third-party",
+        ])
+        self.assertEqual(args.command, "share")
+        self.assertTrue(args.yes_upload)
+
+    def test_guest_install_parses(self):
+        args = self.parser.parse_args([
+            "guest-install", "SL-test1", "firefox",
+            "--manager", "winget", "--guest-os", "win",
+        ])
+        self.assertEqual(args.command, "guest-install")
+        self.assertEqual(args.manager, "winget")
+        self.assertEqual(args.package, "firefox")
+
 
 class RequireLabOrBaseVmTests(unittest.TestCase):
     """The relaxed safety check that lets config-only commands

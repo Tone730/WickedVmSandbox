@@ -1,5 +1,80 @@
 # Changelog
 
+## 1.18.0 — 2027-01-01
+
+**Built-in RE/analysis tools + safe-sharing + guest package installs.**
+Responds to "add reverse engineering and analysis tools, a way to
+share stuff we know is safe, and a way to install things in the VM"
+with concrete pure-Python additions + a gated upload wrapper.
+
+**Reverse-engineering / analysis (pure Python, no deps):**
+
+- `lab.py strings <file> [--min-length N] [--encoding ascii|utf-16le|both]
+  [--max N] [--json]` — extract printable strings like the Unix
+  `strings` tool. ASCII + UTF-16LE (Windows wide strings) + dedup.
+  64 MiB read cap.
+- `lab.py hexdump <file> [--offset O] [--length N] [--width 8|16|32]` —
+  hex+ASCII dump of a byte range. 16 MiB-per-call cap, validated
+  offset + length.
+- `lab.py entropy-map <file> [--block-size N]` — per-block Shannon
+  entropy of a file, with ASCII bar chart and high-entropy-range
+  summary. Finds packed/encrypted regions in a PE/ELF/Mach-O at a
+  glance.
+
+New module `re_tools.py`. These complement the richer
+triage/detection pipeline; nothing here replaces those for a verdict.
+
+**Safe file sharing via gofile.io:**
+
+- `lab.py share <file> [--yes-upload-to-third-party] [--allow-executable]
+  [--json]` — upload a CLEAN file (triage report, OVA of a base VM,
+  screenshot sequence) to gofile.io for analyst-to-analyst sharing.
+
+**Four safety gates** to prevent this becoming a malware-distribution
+channel:
+  1. `--yes-upload-to-third-party` is required (no accidental uploads)
+  2. Files under `evidence/` (the quarantine store) are categorically
+     refused — that's malware samples, never upload
+  3. Files whose first bytes match PE/ELF/Mach-O magic are refused by
+     default; `--allow-executable` overrides (for clean release builds)
+  4. 250 MiB size cap (friction for accidental big uploads)
+
+Without `--yes-upload-to-third-party`, `share` runs a preflight only
+and shows what would happen — safe to curiosity-check.
+
+New module `share_upload.py`. HTTPS-only, no-redirect policy same as
+`notify.py` and `updater.py`.
+
+**Guest package install:**
+
+- `lab.py guest-install <vm> <package> [--manager auto|apt|winget|choco|brew]
+  [--guest-os win|linux|macos]` — install a package INSIDE a running
+  VM via its native package manager. `auto` (default) detects the OS
+  from `guest-info` and picks the right tool. Sample uses:
+  ```
+  lab.py guest-install SL-test1 firefox       # auto-detects winget on Windows
+  lab.py guest-install SL-test1 wireshark     # winget / apt / brew as appropriate
+  lab.py guest-install SL-base build-essential --manager apt
+  ```
+
+Package names restricted to `[A-Za-z0-9._+/-]{1,128}` so they can't
+shell-inject through the guest-exec argv path.
+
+**AI integration is already in the repo:**
+
+`lab.py mcp-server` has been available for a while — it speaks the
+Model Context Protocol on stdio. Point Claude Desktop, Claude Code,
+or any MCP-aware client at it and the AI can drive the entire lab
+(list VMs, check files, run detonations, read triage reports, etc.)
+See `docs/MCP.md`. `--allow-actions` lets the AI take destructive
+actions too; default is read-only.
+
+**Tests:** +39 new (22 re-tools + 12 share_upload safety gates +
+5 argparse). Total **1148 tests passing** (up from 1109).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+109 → 114. Version 1.17.0 → 1.18.0.
+
 ## 1.17.0 — 2027-01-01
 
 **Completeness-sweep release.** Fixes a real bug discovered by
