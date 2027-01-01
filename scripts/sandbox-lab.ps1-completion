@@ -21,7 +21,8 @@ $script:SandboxLabCommands = @(
     'pcap-summary', 'canary', 'evidence-status', 'layers', 'tripwire',
     'tools', 'guide', 'pc', 'history', 'memscan', 'sinkhole', 'panel',
     'tune', 'audit', 'cape-submit', 'cape-submit-url', 'cape-status',
-    'cape-report', 'cape-list', 'cape-summary', 'mcp-server'
+    'cape-report', 'cape-list', 'cape-summary', 'mcp-server',
+    'build-base', 'record-start', 'record-stop', 'export', 'metrics'
 )
 
 $script:SandboxLabGlobalFlags = @(
