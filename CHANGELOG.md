@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.10.0 — 2027-01-01
+
+Two new novel capabilities rather than more VBoxManage wrappers:
+**script-language static triage** (PowerShell / JS / VBS / Python /
+Bash / Batch / HTA) so scripts get first-class structured analysis
+alongside PE / ELF / Mach-O, and **named argument profiles** for
+repeated `create` / `run` / `check` invocations.
+
+**Script-language static triage:**
+
+`triage` now adds a `script` field for samples whose extension or
+shebang identifies them as a script, in the same shape as the
+existing `pe` / `elf` / `macho` fields. Parses:
+
+- Language (from extension + shebang)
+- Line counts (total, non-blank, comment)
+- Longest line (one-line-scripts that unpack their real payload are
+  a strong obfuscation signal)
+- Named obfuscation patterns — 30 of them covering the common loader
+  techniques per language: PowerShell `FromBase64String` /
+  `Invoke-Expression` / `-EncodedCommand` / `DownloadString`; JS
+  `eval` / `unescape` / `atob` / `fromCharCode` / `ActiveXObject`;
+  VBS `CreateObject` / `WScript.Shell`; Python `exec` / `eval` /
+  `base64.b64decode` / `marshal.loads`; Bash `base64 -d` / `eval $`
+  / `curl | sh`; Batch `powershell -enc` / `mshta` / `rundll32`
+- Standalone base64-looking blobs of 128+ chars (count + max length)
+- Character-set estimate (ascii / mostly_ascii / non_ascii)
+- Cumulative `obfuscation_score`
+
+Never raises on malformed input. The same safety model as the other
+triage parsers: reads bytes, never interprets.
+
+**Named argument profiles:**
+
+- `lab.py profile save <name> [--description TEXT] --args "..."` —
+  save a shlex-quoted bundle of arguments under a name
+- `lab.py profile use <name> [--args "..."]` — replay the saved args
+  through the normal parser; any extra `--args` are appended after
+  the saved ones so last-wins semantics override them
+- `lab.py profile list` — show every saved profile with description +
+  argument list
+- `lab.py profile show <name>` — show one profile's full contents
+- `lab.py profile delete <name>` — remove (idempotent; missing name
+  returns 2 not a crash)
+
+Stored as `profiles.json` under the lab's ROOT. Atomic writes (temp
+file + rename) so a crash mid-save never leaves a half-written JSON.
+Profile names are restricted to the same character set as VM names
+(1-64 chars of `[A-Za-z0-9_-]`, starting with letter/digit) so a
+name can never get interpreted as a shell flag.
+
+Solves the "I run this same 40-character `create` every time"
+problem: save it once, use `lab.py profile use ransomware-basic`
+from then on.
+
+**Tests:** +35 new (15 script triage + 20 profile store). New file
+`tests/test_profiles.py`. Total **974 tests passing** (up from 939).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+89 → 90. Version 1.9.0 → 1.10.0.
+
 ## 1.9.0 — 2027-01-01
 
 Headline addition: **`repro` bundles** — one command produces a

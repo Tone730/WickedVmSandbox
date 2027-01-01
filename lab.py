@@ -40,6 +40,7 @@ import ioc_export
 import malware_bazaar
 import network_profiles
 import notify
+import profiles as _profiles
 import pcap_summary
 import protection
 import report_html
@@ -94,7 +95,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -6160,6 +6161,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="list VirtualBox OS type strings that `build-base --os-type` accepts",
     )
 
+    profile_cmd = sub.add_parser(
+        "profile", parents=[common],
+        help="named argument presets for repeated `create`/`run`/`check` invocations",
+    )
+    profile_cmd.add_argument("action",
+                              choices=["save", "use", "list", "show", "delete"])
+    profile_cmd.add_argument("name", nargs="?", default=None,
+                              help="profile name (required for save/use/show/delete)")
+    profile_cmd.add_argument("--description", default=None,
+                              help="one-line description (save only)")
+    profile_cmd.add_argument("--overwrite", action="store_true",
+                              help="save: replace an existing profile with this name")
+    profile_cmd.add_argument("--json", action="store_true",
+                              help="list/show: emit JSON")
+    # A single shlex-parsed string. Avoids argparse.REMAINDER's greediness
+    # swallowing our own flags (--description etc). Use `profile save fast
+    # --description "quick" --args "--cpus 2 --memory-mb 4096"`.
+    profile_cmd.add_argument("--args", dest="args_str", default=None,
+                              help="save: the args to save, as a single quoted "
+                                   "string (shlex-split). use: extra args appended "
+                                   "after the saved ones (last-wins semantics)")
+
     repro_cmd = sub.add_parser(
         "repro", parents=[common],
         help="build a case-handoff zip (manifest + reports + pcap + memdump + recording + OVA)",
@@ -6901,6 +6924,67 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_canary(config, dry_run=args.dry_run)
         if args.command == "evidence-status":
             return cmd_evidence_status(config)
+        if args.command == "profile":
+            # Profiles are a pure-Python JSON store; no VBoxManage needed.
+            # `use` is special: it resolves saved args and re-enters main()
+            # as if those args were passed on the command line.
+            store_path = ROOT / "profiles.json"
+            parsed_extra = shlex.split(args.args_str) if args.args_str else []
+            if args.action == "list":
+                entries = _profiles.list_profiles(store_path)
+                if args.json:
+                    print(json.dumps({"profiles": entries}, indent=2))
+                elif not entries:
+                    print("(no profiles saved yet; use `profile save <name> -- <args>`)")
+                else:
+                    for e in entries:
+                        desc = e["description"] or ""
+                        argstr = " ".join(e["args"])
+                        print(f"  {e['name']:<20} {desc}")
+                        print(f"  {'':<22}args: {argstr}")
+                return 0
+            if args.action == "show":
+                if not args.name:
+                    raise LabError("`profile show` requires a name")
+                entry = _profiles.get_profile(store_path, args.name)
+                if args.json:
+                    print(json.dumps({"name": args.name, **entry}, indent=2))
+                else:
+                    if entry.get("description"):
+                        print(f"description: {entry['description']}")
+                    print(f"args: {' '.join(entry['args'])}")
+                return 0
+            if args.action == "save":
+                if not args.name:
+                    raise LabError("`profile save` requires a name")
+                if not parsed_extra:
+                    raise LabError(
+                        "`profile save <name> --args \"...\"` needs at least "
+                        "one arg inside the --args string to save.")
+                _profiles.save_profile(store_path, args.name, parsed_extra,
+                                       description=args.description,
+                                       overwrite=args.overwrite)
+                print(f"Saved profile {args.name!r} ({len(parsed_extra)} args)")
+                return 0
+            if args.action == "delete":
+                if not args.name:
+                    raise LabError("`profile delete` requires a name")
+                ok = _profiles.delete_profile(store_path, args.name)
+                if ok:
+                    print(f"Deleted profile {args.name!r}")
+                else:
+                    print(f"(no profile named {args.name!r})")
+                    return 2
+                return 0
+            if args.action == "use":
+                if not args.name:
+                    raise LabError("`profile use` requires a name")
+                resolved = _profiles.resolve_args(store_path, args.name,
+                                                  parsed_extra)
+                print(f"(profile {args.name!r}: running `lab.py "
+                      f"{' '.join(shlex.quote(a) for a in resolved)}`)")
+                # Re-enter main() with the resolved args
+                return main(resolved)
         if args.command == "repro":
             # Pure-Python: zips files under ROOT. No VBoxManage needed,
             # so route around the resolve_vbox check that would otherwise
