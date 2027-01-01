@@ -1502,9 +1502,12 @@ class DiskPeekTests(unittest.TestCase):
                 result = lab.disk_peek("SL-demo", offset=0, length=4)
             finally:
                 lab_module.ROOT = Path("/tmp")
-            self.assertEqual(result["disk"], "/vms/SL-demo.vdi")
+            # Path("/vms/SL-demo.vdi") stringifies differently on
+            # POSIX vs Windows (separators); check against the OS form.
+            expected_disk = str(Path("/vms/SL-demo.vdi"))
+            self.assertEqual(result["disk"], expected_disk)
             mediumio = next(c for c in calls if c[0] == "mediumio")
-            self.assertIn("/vms/SL-demo.vdi", mediumio)
+            self.assertIn(expected_disk, mediumio)
 
     def test_decodes_hex_output_to_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1521,12 +1524,14 @@ class DiskPeekTests(unittest.TestCase):
     def test_explicit_disk_skips_showvminfo_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
             lab, calls = self._lab()
+            explicit = Path("/explicit/path.vdi")
             lab.disk_peek("SL-demo", offset=0, length=4,
                           out=Path(tmp) / "out.bin",
-                          disk_path=Path("/explicit/path.vdi"))
-            # mediumio call used the explicit disk
+                          disk_path=explicit)
+            # mediumio call used the explicit disk; compare by OS-native
+            # stringification so Windows backslashes match.
             mediumio = next(c for c in calls if c[0] == "mediumio")
-            self.assertIn("/explicit/path.vdi", mediumio)
+            self.assertIn(str(explicit), mediumio)
 
 
 class ThrottleTests(unittest.TestCase):
