@@ -90,6 +90,7 @@ _sandbox_lab_commands() {
         'guest-copy-from:copy a file from a running VM back to host'
         'bulk-run:sequential batch detonation for a folder of samples'
         'preflight:comprehensive readiness check (is the lab ready to detonate a sample?)'
+        'vm-reset:restore a VM to a snapshot AND start it in one command'
         'network-profiles:list network egress profiles and their risk'
         'capture-start:start a NIC packet capture (pcap)'
         'capture-stop:stop an active NIC capture'

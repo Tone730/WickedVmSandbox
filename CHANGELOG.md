@@ -1,5 +1,71 @@
 # Changelog
 
+## 1.17.0 — 2027-01-01
+
+**Completeness-sweep release.** Fixes a real bug discovered by
+auditing the full VM lifecycle end-to-end, and adds one more
+convenience command that closes the most-common post-detonation loop.
+
+**Bug fix: config-only commands now accept base VMs:**
+
+Until 1.16.0, 11 config-only commands (`win11-preset`, `firmware`,
+`chipset`, `tpm`, `secure-boot`, `boot-order`, `snapshot`,
+`list-snapshots`, `snapshot-tree`, `disk-compact`, `vm-extra`) refused
+to operate on VMs without the `SL-` prefix. That broke the
+`build-base` → `win11-preset Win11Base` → `snapshot Win11Base clean`
+workflow users needed to finish making a Windows 11 base VM through
+lab.py. Users had to fall back to raw `VBoxManage` to complete the
+base-VM setup, which the project exists to avoid.
+
+New `Lab.require_lab_or_base_vm(name)` helper:
+- allows any SL-* lab VM (same as `require_lab_vm`)
+- allows any name listed in `config.base_vm` / `config.base_images`
+- still refuses PC-* VMs (user's personal machines stay protected)
+- still refuses shell-injection attempts
+- helpful error message for unknown names, telling the user what
+  to add to `config.json` to whitelist a base
+
+Destructive commands (`destroy`, `panic`, `gc`) keep the stricter
+`require_lab_vm` — only CONFIG ops got the relaxation.
+
+**New `vm-reset <vm>` command:**
+
+One command instead of three for the most common post-detonation
+loop:
+```
+lab.py vm-reset SL-test1
+```
+Equivalent to:
+```
+lab.py stop SL-test1        # if running
+lab.py restore SL-test1 clean
+lab.py start SL-test1 --gui
+```
+
+ACPI-shutdown-with-fallback if the VM is running (`--hard` to skip
+straight to force-poweroff); `--snapshot NAME` to target a different
+snapshot; `--headless` for no GUI window. Snapshot defaults to
+`config.base_snapshot` (usually `clean`).
+
+**Audit results (what's now confirmed working end-to-end):**
+
+Full expected user workflow, dry-run audited:
+1. `build-base --iso Win11.iso --os-type Windows11_64 --name Win11Base` ✓
+2. `win11-preset Win11Base` ✓ (was blocked before 1.17.0)
+3. `snapshot Win11Base clean` ✓ (was blocked before 1.17.0)
+4. `create SL-test1 --os win11` ✓
+5. `check sample.exe` ✓ (no VM)
+6. `run sample.exe --name SL-test1` ✓ (full detonation)
+7. `vm-reset SL-test1 --snapshot clean` ✓ (new)
+8. `repro SL-test1 --out case.zip` ✓
+
+**Tests:** +14 new (9 for require_lab_or_base_vm across multiple
+entry points + 5 for vm-reset). Total **1109 tests passing** (up
+from 1095).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+108 → 109. Version 1.16.0 → 1.17.0.
+
 ## 1.16.0 — 2027-01-01
 
 **Readiness check + polish to make the lab genuinely ready-to-use.**

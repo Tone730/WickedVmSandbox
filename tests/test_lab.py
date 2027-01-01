@@ -3531,6 +3531,173 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.command, "preflight")
         self.assertTrue(args.fix)
 
+    def test_vm_reset_parses(self):
+        args = self.parser.parse_args([
+            "vm-reset", "SL-test1",
+            "--snapshot", "pre-payload", "--headless", "--hard",
+        ])
+        self.assertEqual(args.command, "vm-reset")
+        self.assertEqual(args.snapshot, "pre-payload")
+        self.assertTrue(args.headless)
+        self.assertTrue(args.hard)
+
+
+class RequireLabOrBaseVmTests(unittest.TestCase):
+    """The relaxed safety check that lets config-only commands
+    (snapshot, firmware, tpm, etc.) operate on BASE VMs, not just
+    lab (SL-*) VMs. Fixes a real bug where win11-preset on a base
+    VM was categorically refused."""
+
+    def _lab(self, base_vm="Win11Base",
+             base_images=None):
+        config = LabConfig(
+            base_vm=base_vm,
+            base_images=base_images or {
+                "win11": {"base_vm": "Win11Base", "base_snapshot": "clean"},
+                "ubuntu": {"base_vm": "UbuntuBase", "base_snapshot": "clean"},
+            })
+        return Lab(config, VBox("VBoxManage", dry_run=True))
+
+    def test_allows_sl_prefix(self):
+        lab = self._lab()
+        # Should not raise
+        lab.require_lab_or_base_vm("SL-test1")
+
+    def test_allows_configured_base_vm(self):
+        lab = self._lab()
+        # The configured base VM name works
+        lab.require_lab_or_base_vm("Win11Base")
+        lab.require_lab_or_base_vm("UbuntuBase")
+
+    def test_refuses_pc_prefix(self):
+        lab = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.require_lab_or_base_vm("PC-My-Workstation")
+        self.assertIn("PC", str(ctx.exception))
+
+    def test_refuses_random_unknown_name(self):
+        lab = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.require_lab_or_base_vm("SomeRandomVM")
+        self.assertIn("unknown VM", str(ctx.exception))
+
+    def test_refuses_shell_injection_in_base_name(self):
+        # Even a name that matches a configured base but has shell chars
+        # must be refused. Build a config with a (theoretical) bad name
+        # and confirm defence in depth.
+        config = LabConfig(
+            base_vm="Win11Base;evil",
+            base_images={})
+        lab = Lab(config, VBox("VBoxManage", dry_run=True))
+        with self.assertRaises(LabError):
+            lab.require_lab_or_base_vm("Win11Base;evil")
+
+    def test_win11_preset_now_accepts_base_vm(self):
+        # The headline bug this fixes: win11-preset Win11Base was refused
+        # which broke the entire 'build a Win11 base VM' flow.
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return 'VMState="poweroff"\n'
+                return ""
+
+        lab = Lab(LabConfig(base_vm="Win11Base"), FakeVBox("VBoxManage"))
+        result = lab.win11_preset("Win11Base")
+        self.assertEqual(result["firmware"], "efi")
+        self.assertTrue(result["secure_boot"])
+
+    def test_firmware_now_accepts_base_vm(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return 'VMState="poweroff"\n'
+                return ""
+
+        lab = Lab(LabConfig(base_vm="Win11Base"), FakeVBox("VBoxManage"))
+        lab.set_firmware("Win11Base", "efi")  # should not raise
+
+    def test_snapshot_now_accepts_base_vm(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        lab = Lab(LabConfig(base_vm="Win11Base"), FakeVBox("VBoxManage"))
+        lab.snapshot("Win11Base", "clean")  # should not raise
+        snap_call = next(c for c in calls if c[0] == "snapshot")
+        self.assertIn("Win11Base", snap_call)
+        self.assertIn("clean", snap_call)
+
+
+class VmResetTests(unittest.TestCase):
+    """The common 'restore snapshot + start in one command' workflow."""
+
+    def _lab(self, state="poweroff"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_resets_stopped_vm_restores_and_starts(self):
+        lab, calls = self._lab(state="poweroff")
+        result = lab.reset("SL-test1")
+        # No stop call needed (already off)
+        stop_calls = [c for c in calls if len(c) >= 3 and c[0] == "controlvm"
+                      and c[2] in ("poweroff", "acpipowerbutton")]
+        self.assertEqual(stop_calls, [])
+        # Did restore snapshot
+        restore = next(c for c in calls if c[0] == "snapshot" and "restore" in c)
+        self.assertIn("clean", restore)
+        # Did start
+        start = next(c for c in calls if c[0] == "startvm")
+        self.assertIn("gui", start)
+        self.assertEqual(result["snapshot"], "clean")
+
+    def test_resets_running_vm_stops_first(self):
+        lab, calls = self._lab(state="running")
+        # Mock time.sleep so the ACPI-wait loop doesn't actually wait
+        import time as _t
+        orig_sleep = _t.sleep
+        _t.sleep = lambda s: None
+        try:
+            lab.reset("SL-test1", hard=True)
+        finally:
+            _t.sleep = orig_sleep
+        # Should have issued a poweroff
+        self.assertTrue(any(c[:2] == ["controlvm", "SL-test1"] and "poweroff" in c
+                            for c in calls))
+
+    def test_reset_honors_custom_snapshot(self):
+        lab, calls = self._lab(state="poweroff")
+        lab.reset("SL-test1", snapshot="pre-payload")
+        restore = next(c for c in calls if c[0] == "snapshot" and "restore" in c)
+        self.assertIn("pre-payload", restore)
+
+    def test_reset_headless(self):
+        lab, calls = self._lab(state="poweroff")
+        lab.reset("SL-test1", gui=False)
+        start = next(c for c in calls if c[0] == "startvm")
+        self.assertIn("headless", start)
+
+    def test_reset_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.reset("PersonalVM")
+
 
 class PreflightTests(unittest.TestCase):
     """Comprehensive readiness check. Structured so the test doesn't
