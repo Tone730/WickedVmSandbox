@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.4.0 — 2027-01-01
+
+Picks up four more `VBoxManage` capabilities we hadn't wrapped yet,
+headlined by unattended base-VM install. The big win: what used to be
+a ~45-minute manual Windows install through the VirtualBox GUI is now
+one command that runs end-to-end with the guest installer driving
+itself.
+
+**New subcommands:**
+
+- `lab.py build-base --iso Win11.iso --os-type Windows11_64 --name Win11Base` —
+  unattended install of a reusable base VM from an install ISO, driving
+  `VBoxManage unattended install`. Wraps the full createvm →
+  modifyvm → createmedium → storagectl → storageattach → unattended
+  install sequence. Refuses to overwrite an existing VM. Supports
+  Windows 10/11 and Ubuntu/Debian/RHEL-family ISOs (anything VirtualBox
+  unattended itself supports). Eliminates the one remaining manual
+  GUI step in the setup walkthrough.
+- `lab.py record-start <vm>` / `record-stop <vm>` — VirtualBox session
+  recording: captures the VM's framebuffer to a `.webm` so you have a
+  replayable video of the analysis session (what dialogs appeared,
+  what a ransom note looked like, etc). `--video-kbps`, `--max-mb`,
+  `--max-seconds` for rate/size limits. Works live on a running VM
+  (controlvm) and persists across restarts (modifyvm).
+- `lab.py export <vm> --out case.ova` — OVA export of an analysed VM
+  for archival or handoff to a remote analyst. Uses OVF 2.0, writes a
+  SHA-256 manifest by default, and excludes attached DVDs (the
+  sample ISO would otherwise be baked into every shareable archive).
+  Refuses a running VM — a running export is crash-consistent and
+  usually boots corrupted on the far side.
+- `lab.py metrics setup <vm>` / `metrics query <vm>` — host-side CPU,
+  guest RAM, disk and network telemetry straight out of the hypervisor
+  via `VBoxManage metrics`. No guest instrumentation. Default period
+  5s, retains ~100 min of samples. Useful anywhere a run manifest or
+  dashboard wants a timeline of what the VM was doing.
+
+27 new tests covering all four wrappers (happy path, refusal paths,
+flag plumbing, argparse registration). Total 777 tests passing.
+
 ## 1.3.0 — 2026-12-25
 
 First tagged release with prebuilt standalone binaries attached

@@ -1192,5 +1192,336 @@ class AllScannersFlagParsingTests(unittest.TestCase):
         self.assertTrue(use_clamav and use_vt and use_mb)
 
 
+class BuildBaseTests(unittest.TestCase):
+    """VBoxManage unattended install wrapper.
+
+    Exercises the happy path (createvm/modifyvm/createmedium/storagectl/
+    storageattach/unattended install), refusal to clobber an existing VM,
+    refusal of a missing ISO, and the per-flag plumbing (no-additions,
+    start=none).
+    """
+
+    def _recording_lab(self, existing_vms=(), iso_exists=True, dry_run=False):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                # VMs Lab.vm_names() reads are returned from `list vms`
+                if args == ("list", "vms"):
+                    return "\n".join(f'"{v}" {{xxxx-{i}}}'
+                                     for i, v in enumerate(existing_vms)) + "\n"
+                if args[:2] == ("showvminfo", ) + (args[1],):
+                    pass
+                if args[0] == "showvminfo":
+                    # Return a machine-readable blob with CfgFile pointing at
+                    # a plausible VM folder so build_base can derive disk path.
+                    return (f'CfgFile="/fake/VirtualBox VMs/{args[1]}/{args[1]}.vbox"\n'
+                            'VMState="poweroff"\n')
+                return ""
+
+        vbox = RecordingVBox("VBoxManage", dry_run=dry_run)
+        return Lab(LabConfig(), vbox), calls
+
+    def test_happy_path_issues_full_vboxmanage_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "win11.iso"
+            iso.write_bytes(b"\x00" * 1024)  # placeholder; build_base only stats it
+            lab, calls = self._recording_lab()
+            result = lab.build_base("Win11Base", iso, "Windows11_64")
+            verbs = [c[0] for c in calls]
+            self.assertIn("createvm", verbs)
+            self.assertIn("modifyvm", verbs)
+            self.assertIn("createmedium", verbs)
+            self.assertIn("storagectl", verbs)
+            self.assertIn("storageattach", verbs)
+            self.assertIn("unattended", verbs)
+            # unattended install got the right ISO and the install-additions flag
+            install = next(c for c in calls if c[0] == "unattended")
+            self.assertEqual(install[1], "install")
+            self.assertEqual(install[2], "Win11Base")
+            self.assertIn("--iso", install)
+            self.assertIn(str(iso.resolve()), install)
+            self.assertIn("--install-additions", install)
+            self.assertIn("--start-vm", install)
+            self.assertEqual(result["name"], "Win11Base")
+            self.assertTrue(result["started"])
+
+    def test_refuses_to_clobber_existing_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "win11.iso"
+            iso.write_bytes(b"\x00")
+            lab, _ = self._recording_lab(existing_vms=("Win11Base",))
+            with self.assertRaises(LabError) as ctx:
+                lab.build_base("Win11Base", iso, "Windows11_64")
+            self.assertIn("already exists", str(ctx.exception))
+
+    def test_refuses_missing_iso(self):
+        lab, _ = self._recording_lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.build_base("Win11Base", Path("/nope/missing.iso"), "Windows11_64")
+        self.assertIn("ISO not found", str(ctx.exception))
+
+    def test_no_additions_flag_omits_install_additions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "win11.iso"
+            iso.write_bytes(b"\x00")
+            lab, calls = self._recording_lab()
+            lab.build_base("Win11Base", iso, "Windows11_64", install_additions=False)
+            install = next(c for c in calls if c[0] == "unattended")
+            self.assertNotIn("--install-additions", install)
+
+    def test_start_none_omits_start_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "win11.iso"
+            iso.write_bytes(b"\x00")
+            lab, calls = self._recording_lab()
+            result = lab.build_base("Win11Base", iso, "Windows11_64", start_ui="none")
+            install = next(c for c in calls if c[0] == "unattended")
+            self.assertNotIn("--start-vm", install)
+            self.assertFalse(result["started"])
+
+    def test_invalid_start_ui_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "win11.iso"
+            iso.write_bytes(b"\x00")
+            lab, _ = self._recording_lab()
+            with self.assertRaises(LabError):
+                lab.build_base("Win11Base", iso, "Windows11_64", start_ui="banana")
+
+
+class RecordingTests(unittest.TestCase):
+    """VBoxManage session recording wrapper."""
+
+    def _lab(self, vm_state="poweroff"):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{vm_state}"\n'
+                return ""
+
+        return Lab(LabConfig(), RecordingVBox("VBoxManage")), calls
+
+    def test_record_start_writes_modifyvm_flags(self):
+        lab, calls = self._lab(vm_state="poweroff")
+        result = lab.record_start("SL-demo")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--recording", modify)
+        self.assertIn("on", modify)
+        self.assertIn("--recording-file", modify)
+        self.assertTrue(result["out"].endswith(".webm"))
+        # stopped VM: no controlvm recording on
+        self.assertFalse(any(c[:2] == ["controlvm", "SL-demo"]
+                             and "recording" in c for c in calls))
+
+    def test_record_start_running_vm_also_fires_controlvm_live(self):
+        lab, calls = self._lab(vm_state="running")
+        lab.record_start("SL-demo")
+        # running VM: controlvm recording on also fires so recording
+        # begins immediately rather than at next boot
+        self.assertTrue(any(c[:3] == ["controlvm", "SL-demo", "recording"]
+                            for c in calls))
+
+    def test_record_start_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.record_start("SomePersonalVM")
+
+    def test_record_start_honors_limits(self):
+        lab, calls = self._lab()
+        lab.record_start("SL-demo", max_mb=100, max_seconds=600, video_kbps=1024)
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--recording-max-size", modify)
+        self.assertIn("100", modify)
+        self.assertIn("--recording-max-time", modify)
+        self.assertIn("600", modify)
+        self.assertIn("--recording-video-rate", modify)
+        self.assertIn("1024", modify)
+
+    def test_record_stop_sets_modifyvm_off(self):
+        lab, calls = self._lab(vm_state="poweroff")
+        lab.record_stop("SL-demo")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--recording", modify)
+        self.assertIn("off", modify)
+
+
+class ExportOvaTests(unittest.TestCase):
+    """VBoxManage export --ovf20 wrapper."""
+
+    def _lab(self, vm_state="poweroff"):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{vm_state}"\n'
+                return ""
+
+        return Lab(LabConfig(), RecordingVBox("VBoxManage")), calls
+
+    def test_export_happy_path_uses_ovf20_and_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "case.ova"
+            lab, calls = self._lab(vm_state="poweroff")
+            result = lab.export_ova("SL-demo", out)
+            export = next(c for c in calls if c[0] == "export")
+            self.assertIn("--ovf20", export)
+            self.assertIn("--manifest", export)
+            self.assertIn("--options=nomacs", export)  # no DVD images by default
+            self.assertEqual(result["out"], str(out))
+
+    def test_export_refuses_running_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "case.ova"
+            lab, _ = self._lab(vm_state="running")
+            with self.assertRaises(LabError) as ctx:
+                lab.export_ova("SL-demo", out)
+            self.assertIn("poweroff", str(ctx.exception))
+
+    def test_export_include_iso_drops_nomacs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "case.ova"
+            lab, calls = self._lab()
+            lab.export_ova("SL-demo", out, include_iso=True)
+            export = next(c for c in calls if c[0] == "export")
+            self.assertNotIn("--options=nomacs", export)
+
+    def test_export_no_manifest_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "case.ova"
+            lab, calls = self._lab()
+            result = lab.export_ova("SL-demo", out, manifest=False)
+            export = next(c for c in calls if c[0] == "export")
+            self.assertNotIn("--manifest", export)
+            self.assertIn("no manifest", result["note"].lower())
+
+    def test_export_rejects_non_lab_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "case.ova"
+            lab, _ = self._lab()
+            with self.assertRaises(LabError):
+                lab.export_ova("SomePersonalVM", out)
+
+
+class MetricsTests(unittest.TestCase):
+    """VBoxManage metrics setup/query wrapper."""
+
+    def _lab(self):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[:2] == ("metrics", "query"):
+                    return ("Object     Metric                       Values\n"
+                            "SL-demo    CPU/Load/User                12.34%\n")
+                return ""
+
+        return Lab(LabConfig(), RecordingVBox("VBoxManage")), calls
+
+    def test_setup_issues_metrics_setup_with_period_and_samples(self):
+        lab, calls = self._lab()
+        lab.metrics_setup("SL-demo", period_seconds=10, samples_to_keep=500)
+        setup = next(c for c in calls if c[:2] == ["metrics", "setup"])
+        self.assertIn("--period", setup)
+        self.assertIn("10", setup)
+        self.assertIn("--samples", setup)
+        self.assertIn("500", setup)
+        self.assertIn("SL-demo", setup)
+
+    def test_query_returns_vboxmanage_output(self):
+        lab, _ = self._lab()
+        result = lab.metrics_query("SL-demo")
+        self.assertIn("CPU/Load/User", result["output"])
+
+    def test_setup_rejects_bad_period(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.metrics_setup("SL-demo", period_seconds=0)
+        with self.assertRaises(LabError):
+            lab.metrics_setup("SL-demo", period_seconds=10000)
+
+    def test_setup_rejects_bad_samples(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.metrics_setup("SL-demo", samples_to_keep=0)
+        with self.assertRaises(LabError):
+            lab.metrics_setup("SL-demo", samples_to_keep=1_000_000)
+
+    def test_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.metrics_setup("SomePersonalVM")
+        with self.assertRaises(LabError):
+            lab.metrics_query("SomePersonalVM")
+
+
+class NewSubcommandArgparseTests(unittest.TestCase):
+    """The new subcommands are wired into the argparse tree."""
+
+    def setUp(self):
+        self.parser = lab_module.build_parser()
+
+    def test_build_base_parses(self):
+        args = self.parser.parse_args([
+            "build-base", "--name", "Win11Base",
+            "--iso", "/tmp/win11.iso", "--os-type", "Windows11_64",
+            "--disk-gb", "80", "--memory-mb", "8192", "--cpus", "4",
+            "--user", "analyst", "--password", "s3cret",
+            "--no-additions", "--start", "headless",
+        ])
+        self.assertEqual(args.command, "build-base")
+        self.assertEqual(args.name, "Win11Base")
+        self.assertEqual(args.os_type, "Windows11_64")
+        self.assertEqual(args.disk_gb, 80)
+        self.assertTrue(args.no_additions)
+        self.assertEqual(args.start, "headless")
+
+    def test_record_start_parses(self):
+        args = self.parser.parse_args([
+            "record-start", "SL-demo",
+            "--video-kbps", "1024", "--max-mb", "200", "--max-seconds", "900",
+        ])
+        self.assertEqual(args.command, "record-start")
+        self.assertEqual(args.name, "SL-demo")
+        self.assertEqual(args.video_kbps, 1024)
+
+    def test_record_stop_parses(self):
+        args = self.parser.parse_args(["record-stop", "SL-demo"])
+        self.assertEqual(args.command, "record-stop")
+        self.assertEqual(args.name, "SL-demo")
+
+    def test_export_parses(self):
+        args = self.parser.parse_args([
+            "export", "SL-demo", "--out", "/tmp/case.ova",
+            "--no-manifest", "--include-iso",
+        ])
+        self.assertEqual(args.command, "export")
+        self.assertTrue(args.no_manifest)
+        self.assertTrue(args.include_iso)
+
+    def test_metrics_setup_parses(self):
+        args = self.parser.parse_args([
+            "metrics", "setup", "SL-demo", "--period", "15", "--samples", "200",
+        ])
+        self.assertEqual(args.command, "metrics")
+        self.assertEqual(args.action, "setup")
+        self.assertEqual(args.period, 15)
+
+    def test_metrics_query_parses(self):
+        args = self.parser.parse_args([
+            "metrics", "query", "SL-demo",
+            "--metric-list", "CPU/Load/User,Net/Rate/Rx",
+        ])
+        self.assertEqual(args.command, "metrics")
+        self.assertEqual(args.action, "query")
+        self.assertEqual(args.metric_list, "CPU/Load/User,Net/Rate/Rx")
+
+
 if __name__ == "__main__":
     unittest.main()

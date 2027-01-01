@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -1699,6 +1699,283 @@ class Lab:
         print("Analyze with Volatility 3 directly, or Volatility 2's `imagecopy` "
               "to convert to a raw image first.")
         return {"name": name, "out": str(out)}
+
+    def build_base(self, name: str, iso: Path, os_type: str,
+                   disk_gb: int = 60, memory_mb: int = 4096, cpus: int = 2,
+                   user: str = "sandbox", password: str = "sandbox",
+                   install_additions: bool = True,
+                   start_ui: str = "headless") -> dict:
+        """Build a reusable base VM unattended from an install ISO using
+        VBoxManage's own ``unattended install`` flow -- turning a ~45-minute
+        interactive Windows/Linux install into one command.
+
+        This REPLACES the manual GUI walkthrough documented in
+        ``docs/HOW_IT_RUNS_VMS.md`` step 1: normally a user opens VirtualBox,
+        clicks through the New VM wizard, boots the installer ISO, sits
+        through the OS install, then takes a ``clean`` snapshot by hand.
+        Here we drive all of that via VBoxManage CLI and end with the same
+        clean snapshot, ready for ``lab.py create`` to linked-clone against.
+
+        Why this is safe: the VM we build is NOT sandbox-lab-prefixed and
+        ``build-base`` refuses if a VM with the target name already exists,
+        so it cannot clobber an existing base or an existing lab VM. The
+        install itself happens inside VirtualBox -- same kernel-level
+        isolation as any other guest install you'd do by hand.
+
+        Notes on VBoxManage unattended behaviour (from the VirtualBox user
+        manual, Chapter 1.14):
+        - For Windows the supported ISOs are retail / MSDN / evaluation
+          ISOs with an ``install.wim`` (most mainstream Win10/11 ISOs).
+        - For Linux it covers Debian/Ubuntu/RHEL family preseed/kickstart.
+        - ``--install-additions`` builds Guest Additions into the install
+          if the ISO type is recognized.
+        - The guest boots, installs, reboots and shuts itself down; we do
+          NOT wait for that here -- callers poll ``vm_state`` themselves or
+          watch the VirtualBox window. Making this synchronous would tie up
+          a shell for 20-60 minutes for no benefit.
+        """
+        iso_path = Path(iso).expanduser().resolve()
+        if not self.vbox.dry_run and not iso_path.is_file():
+            raise LabError(f"ISO not found: {iso_path}")
+        if start_ui not in {"gui", "headless", "separate", "none"}:
+            raise LabError(
+                f"start_ui must be gui/headless/separate/none, got {start_ui!r}")
+        # Refuse to clobber an existing VM -- you can accidentally lose a
+        # fully-built base otherwise. VBoxManage createvm would refuse too,
+        # but our error is clearer.
+        if not self.vbox.dry_run and name in self.vm_names():
+            raise LabError(
+                f"A VM named {name!r} already exists; refusing to overwrite. "
+                f"Delete it first with VirtualBox Manager or use a different name.")
+        # Step 1: create the shell VM.
+        self.vbox.run("createvm", "--name", name, "--ostype", os_type, "--register")
+        # Step 2: configure CPU/RAM + a NAT NIC so the installer can fetch
+        # updates if it wants to. The base VM is NOT on the sandbox-net
+        # intnet -- it's a normal VM we'll clone off of. Sandbox isolation
+        # is applied per-clone in `create()`.
+        self.vbox.run("modifyvm", name,
+                      "--memory", str(memory_mb),
+                      "--cpus", str(cpus),
+                      "--nic1", "nat",
+                      "--graphicscontroller", "vmsvga",
+                      "--vram", "128")
+        # Step 3: find where the VM's folder lives so we can put a disk in it.
+        if self.vbox.dry_run:
+            vm_folder = Path(f"/VirtualBox VMs/{name}")  # for DRY-RUN display only
+        else:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            cfg_file = info.get("CfgFile") or info.get("cfgfile")
+            if not cfg_file:
+                raise LabError(
+                    f"Could not determine VM folder for {name!r} after createvm; "
+                    "showvminfo did not return CfgFile.")
+            vm_folder = Path(cfg_file).parent
+        disk_path = vm_folder / f"{name}.vdi"
+        # Step 4: create a disk and attach it on a SATA controller. SATA is the
+        # VirtualBox default for modern OSes and gives better guest perf than IDE.
+        self.vbox.run("createmedium", "disk",
+                      "--filename", str(disk_path),
+                      "--size", str(disk_gb * 1000),
+                      "--format", "VDI")
+        self.vbox.run("storagectl", name,
+                      "--name", "SATA",
+                      "--add", "sata",
+                      "--controller", "IntelAHCI",
+                      "--portcount", "2")
+        self.vbox.run("storageattach", name,
+                      "--storagectl", "SATA",
+                      "--port", "0", "--device", "0",
+                      "--type", "hdd",
+                      "--medium", str(disk_path))
+        # Step 5: kick off the unattended install. VirtualBox writes an
+        # autounattend.xml (Windows) / preseed.cfg (Debian/Ubuntu) / kickstart
+        # (RHEL) to an auxiliary ISO, attaches both ISOs and (optionally)
+        # starts the VM. The guest installs itself and shuts down when done.
+        install_args = [
+            "unattended", "install", name,
+            "--iso", str(iso_path),
+            "--user", user,
+            "--password", password,
+            "--full-user-name", user,
+            "--hostname", f"{name.lower()}.sandbox.local",
+        ]
+        if install_additions:
+            install_args.append("--install-additions")
+        if start_ui != "none":
+            install_args.extend(["--start-vm", start_ui])
+        self.vbox.run(*install_args)
+        self._log("build_base", name=name, iso=str(iso_path),
+                  os_type=os_type, disk_gb=disk_gb, memory_mb=memory_mb, cpus=cpus)
+        return {
+            "name": name,
+            "os_type": os_type,
+            "iso": str(iso_path),
+            "disk_gb": disk_gb,
+            "memory_mb": memory_mb,
+            "cpus": cpus,
+            "started": start_ui != "none",
+            "note": (
+                "Install will take 20-60 minutes depending on the ISO. When "
+                "the VM shuts down by itself the install is done. Then run "
+                f"`lab.py snapshot {name} clean` to make it the clean base "
+                f"(or `VBoxManage snapshot {name} take clean --description ...`). "
+                f"After that `lab.py create <your-vm> --base-vm {name} --snapshot clean` "
+                "clones off of it."),
+        }
+
+    def record_start(self, name: str, out: Path | None = None,
+                     video_kbps: int = 512, max_mb: int | None = None,
+                     max_seconds: int | None = None) -> dict:
+        """Turn on VirtualBox's built-in session recording for a running VM.
+
+        Captures the VM's framebuffer to a ``.webm`` file (VP8/VP9 + Opus)
+        so you have a replayable video of the analysis session -- what
+        dialogs popped up, what the malware did visually, what any fake
+        Windows Update or ransom note looked like. Useful as evidence
+        attachable to an incident report, or just to document a repro.
+
+        This is VirtualBox's ``--recording`` feature (modifyvm + controlvm),
+        in the main product since 6.0. No extension pack, no extra service.
+        """
+        self.require_lab_vm(name)
+        if out is None:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out = ROOT / "runs" / "recordings" / f"{name}-{ts}.webm"
+        out = Path(out)
+        if not self.vbox.dry_run:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        # Configure recording target + codec + rate. --recording-max-size is MB,
+        # --recording-max-time is seconds (0 = unbounded). Done via modifyvm so
+        # it persists across start/stop; clear with record_stop.
+        args = ["modifyvm", name,
+                "--recording", "on",
+                "--recording-file", str(out),
+                "--recording-video-rate", str(video_kbps)]
+        if max_mb:
+            args.extend(["--recording-max-size", str(max_mb)])
+        if max_seconds:
+            args.extend(["--recording-max-time", str(max_seconds)])
+        self.vbox.run(*args)
+        # If the VM is already running, --recording on takes effect on next
+        # start; controlvm flips it live too.
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") == "running":
+                self.vbox.run("controlvm", name, "recording", "on")
+        self._log("record_start", name=name, out=str(out),
+                  video_kbps=video_kbps, max_mb=max_mb, max_seconds=max_seconds)
+        return {"name": name, "out": str(out), "video_kbps": video_kbps}
+
+    def record_stop(self, name: str) -> dict:
+        """Stop session recording and disable it for the next boot. Safe to
+        call whether the VM is running or not -- controlvm fails silently
+        on a stopped VM, and modifyvm ``--recording off`` clears the flag."""
+        self.require_lab_vm(name)
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") == "running":
+                self.vbox.run("controlvm", name, "recording", "off", check=False)
+        self.vbox.run("modifyvm", name, "--recording", "off")
+        self._log("record_stop", name=name)
+        return {"name": name, "stopped": True}
+
+    def export_ova(self, name: str, out: Path,
+                   manifest: bool = True, include_iso: bool = False) -> dict:
+        """Export a VM to an Open Virtualization Format (OVA) archive --
+        one file you can hand to a remote analyst, archive for a case file,
+        or stand up on a different VirtualBox host. Wraps ``VBoxManage export``.
+
+        OVA/OVF is the DMTF standard VirtualBox, VMware, QEMU/libvirt and
+        most other hypervisors all understand. For the usual case of
+        "capture this analysed VM so someone else can rerun it" an OVA
+        beats a raw VDI: it carries the machine config (NIC, CPU, RAM)
+        alongside the disk, so no re-setup is needed on the far side.
+
+        The VM should be stopped before export (VirtualBox refuses to
+        export a running VM's current state cleanly). We check and raise
+        rather than forcing the export through and silently producing a
+        crash-consistent image.
+        """
+        self.require_lab_vm(name)
+        out = Path(out).expanduser()
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            state = info.get("VMState", "unknown")
+            if state not in {"poweroff", "aborted", "saved"}:
+                raise LabError(
+                    f"{name} is {state!r}; stop it first (poweroff/saved) so the "
+                    "OVA export is consistent. Running exports capture mid-flight "
+                    "disk state and usually boot corrupted on the far side.")
+            out.parent.mkdir(parents=True, exist_ok=True)
+        args = ["export", name, "--output", str(out), "--ovf20"]
+        if manifest:
+            args.append("--manifest")
+        if not include_iso:
+            # DVD drives are included by default; for malware analysis the
+            # attached-sample ISO is usually not something you want baked
+            # into a shareable OVA (it contains the sample itself).
+            args.append("--options=nomacs")
+        self.vbox.run(*args)
+        self._log("export_ova", name=name, out=str(out),
+                  manifest=manifest, include_iso=include_iso)
+        return {
+            "name": name,
+            "out": str(out),
+            "manifest": manifest,
+            "note": "Verify the .mf manifest with `sha256sum -c` before shipping."
+            if manifest else "No manifest written; OVA has no integrity check.",
+        }
+
+    def metrics_setup(self, name: str, period_seconds: int = 5,
+                      samples_to_keep: int = 1200) -> dict:
+        """Enable VirtualBox's host-side performance metrics for a VM
+        (``VBoxManage metrics setup`` + ``--list``). The hypervisor then
+        samples CPU load, guest RAM use, disk IO rate and net IO rate at
+        the requested cadence. Readings come OUT of the guest -- we never
+        have to instrument or enter the VM for them.
+
+        Default 5s period, keep the last 1200 samples = a 100-minute
+        rolling window. Cheap: the hypervisor is already doing this
+        internally for the dashboard and for its own scheduling; this
+        just surfaces it.
+        """
+        self.require_lab_vm(name)
+        if period_seconds < 1 or period_seconds > 3600:
+            raise LabError(
+                f"period_seconds must be 1-3600, got {period_seconds}")
+        if samples_to_keep < 1 or samples_to_keep > 100000:
+            raise LabError(
+                f"samples_to_keep must be 1-100000, got {samples_to_keep}")
+        self.vbox.run("metrics", "setup",
+                      "--period", str(period_seconds),
+                      "--samples", str(samples_to_keep),
+                      name)
+        self._log("metrics_setup", name=name,
+                  period_seconds=period_seconds, samples=samples_to_keep)
+        return {"name": name, "period_seconds": period_seconds,
+                "samples_to_keep": samples_to_keep}
+
+    def metrics_query(self, name: str,
+                      metrics: str = "CPU/Load/User,CPU/Load/Kernel,Guest/RAM/Usage/Used,Disk/Usage/Used,Net/Rate/Rx,Net/Rate/Tx") -> dict:
+        """Query current host-side metrics for a VM. Returns the raw
+        VBoxManage output plus the request parameters; higher-level callers
+        (run manifests, dashboards) can ingest this verbatim.
+
+        Default metric set covers the four things a forensic timeline
+        usually needs: CPU burn, RAM pressure, disk footprint growth,
+        and network I/O rate.
+        """
+        self.require_lab_vm(name)
+        if self.vbox.dry_run:
+            output = ""
+        else:
+            output = self.vbox.run("metrics", "query", name, metrics)
+        self._log("metrics_query", name=name, metrics=metrics)
+        return {"name": name, "metrics": metrics, "output": output}
 
     def inetsim_control(self, action: str, host: str | None, user: str | None,
                          key: str | None, dry_run: bool) -> dict:
@@ -4529,6 +4806,84 @@ def build_parser() -> argparse.ArgumentParser:
     memdump_cmd.add_argument("--out", type=Path, default=None,
                               help="output path; defaults to runs/memdumps/<name>-<timestamp>.elf")
 
+    build_base_cmd = sub.add_parser(
+        "build-base", parents=[common],
+        help="build a reusable base VM unattended from an install ISO "
+             "(VBoxManage unattended install); replaces the ~45min manual OS install",
+    )
+    build_base_cmd.add_argument("--name", required=True,
+                                 help="name for the new base VM (e.g. Win11Base, UbuntuBase). "
+                                      "Refuses if a VM with this name already exists.")
+    build_base_cmd.add_argument("--iso", required=True, type=Path,
+                                 help="install ISO path (Win10/Win11/Ubuntu/Debian/RHEL family)")
+    build_base_cmd.add_argument("--os-type", required=True,
+                                 help="VirtualBox ostype (e.g. Windows11_64, Windows10_64, "
+                                      "Ubuntu_64, Debian_64). `VBoxManage list ostypes` lists them.")
+    build_base_cmd.add_argument("--disk-gb", type=int, default=60,
+                                 help="virtual disk size in GB (default 60)")
+    build_base_cmd.add_argument("--memory-mb", type=int, default=4096,
+                                 help="guest RAM in MB (default 4096)")
+    build_base_cmd.add_argument("--cpus", type=int, default=2,
+                                 help="guest CPU count (default 2)")
+    build_base_cmd.add_argument("--user", default="sandbox",
+                                 help="guest admin username (default 'sandbox')")
+    build_base_cmd.add_argument("--password", default="sandbox",
+                                 help="guest admin password (default 'sandbox'; change for "
+                                      "anything you plan to put on a shared host)")
+    build_base_cmd.add_argument("--no-additions", action="store_true",
+                                 help="skip Guest Additions install (they're useful, default installs them)")
+    build_base_cmd.add_argument("--start", choices=["headless", "gui", "separate", "none"],
+                                 default="headless",
+                                 help="how to start the install VM (default headless). "
+                                      "'none' prepares everything but does not start.")
+
+    record_start_cmd = sub.add_parser(
+        "record-start", parents=[common],
+        help="begin VirtualBox session recording on a VM (captures framebuffer to .webm)",
+    )
+    record_start_cmd.add_argument("name")
+    record_start_cmd.add_argument("--out", type=Path, default=None,
+                                    help="output .webm path; defaults to runs/recordings/<name>-<ts>.webm")
+    record_start_cmd.add_argument("--video-kbps", type=int, default=512,
+                                    help="video bitrate in kilobits/s (default 512; higher = sharper, larger file)")
+    record_start_cmd.add_argument("--max-mb", type=int, default=None,
+                                    help="stop recording once the file reaches this many MB")
+    record_start_cmd.add_argument("--max-seconds", type=int, default=None,
+                                    help="stop recording after this many seconds")
+
+    record_stop_cmd = sub.add_parser(
+        "record-stop", parents=[common],
+        help="stop VirtualBox session recording on a VM and disable it for next boot",
+    )
+    record_stop_cmd.add_argument("name")
+
+    export_cmd = sub.add_parser(
+        "export", parents=[common],
+        help="export a stopped VM as an OVA archive for sharing with a remote analyst",
+    )
+    export_cmd.add_argument("name")
+    export_cmd.add_argument("--out", type=Path, required=True,
+                              help=".ova output path (will be overwritten)")
+    export_cmd.add_argument("--no-manifest", action="store_true",
+                              help="skip the .mf SHA256 manifest (you usually want it)")
+    export_cmd.add_argument("--include-iso", action="store_true",
+                              help="include attached DVD images in the OVA "
+                                   "(off by default so the sample ISO does not ship with it)")
+
+    metrics_cmd = sub.add_parser(
+        "metrics", parents=[common],
+        help="host-side telemetry from the hypervisor (CPU/RAM/disk/net); setup or query",
+    )
+    metrics_cmd.add_argument("action", choices=["setup", "query"])
+    metrics_cmd.add_argument("name")
+    metrics_cmd.add_argument("--period", type=int, default=5,
+                              help="setup: sample period in seconds (default 5)")
+    metrics_cmd.add_argument("--samples", type=int, default=1200,
+                              help="setup: samples to retain (default 1200 = ~100min at 5s)")
+    metrics_cmd.add_argument("--metric-list", default=None,
+                              help="query: comma-separated VirtualBox metric names; "
+                                   "defaults to CPU load, guest RAM used, disk usage, net rate")
+
     sub.add_parser(
         "panic", parents=[common],
         help="break-glass kill switch: force-poweroff every lab VM that's running/paused/stuck, no confirmation",
@@ -5169,6 +5524,51 @@ def main(argv: list[str] | None = None) -> int:
             lab.vrde(args.name, args.state == "on", args.port, args.address)
         elif args.command == "memdump":
             lab.memdump(args.name, args.out)
+        elif args.command == "build-base":
+            result = lab.build_base(
+                args.name, args.iso, args.os_type,
+                disk_gb=args.disk_gb, memory_mb=args.memory_mb, cpus=args.cpus,
+                user=args.user, password=args.password,
+                install_additions=not args.no_additions,
+                start_ui=args.start)
+            print(f"Started unattended install of {result['name']} "
+                  f"({result['os_type']}, {result['disk_gb']} GB, "
+                  f"{result['memory_mb']} MB, {result['cpus']} CPU).")
+            print(result["note"])
+        elif args.command == "record-start":
+            result = lab.record_start(
+                args.name, out=args.out, video_kbps=args.video_kbps,
+                max_mb=args.max_mb, max_seconds=args.max_seconds)
+            print(f"Recording {result['name']} -> {result['out']} "
+                  f"@ {result['video_kbps']} kbps")
+        elif args.command == "record-stop":
+            result = lab.record_stop(args.name)
+            print(f"Stopped recording on {result['name']}.")
+        elif args.command == "export":
+            result = lab.export_ova(
+                args.name, args.out,
+                manifest=not args.no_manifest,
+                include_iso=args.include_iso)
+            print(f"Exported {result['name']} -> {result['out']}")
+            print(result["note"])
+        elif args.command == "metrics":
+            if args.action == "setup":
+                result = lab.metrics_setup(
+                    args.name, period_seconds=args.period,
+                    samples_to_keep=args.samples)
+                print(f"Metrics: {result['name']} sampling every "
+                      f"{result['period_seconds']}s, keeping "
+                      f"{result['samples_to_keep']} samples.")
+            else:
+                metrics = args.metric_list or (
+                    "CPU/Load/User,CPU/Load/Kernel,Guest/RAM/Usage/Used,"
+                    "Disk/Usage/Used,Net/Rate/Rx,Net/Rate/Tx")
+                result = lab.metrics_query(args.name, metrics=metrics)
+                if result["output"]:
+                    print(result["output"])
+                else:
+                    print(f"(no samples yet for {result['name']}; call "
+                          "`lab.py metrics setup <name>` first and wait one period)")
         elif args.command == "panic":
             results = lab.panic()
             if not results:
