@@ -96,7 +96,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -650,6 +650,68 @@ class Lab:
                 "Use `lab.py pc ...` for it, and never test samples in it.")
         require_safe_name(name, self.config.vm_prefix)
 
+    def _configured_base_names(self) -> set[str]:
+        """The VM names the config file names as base VMs. Used by
+        ``require_lab_or_base_vm`` to let config-only commands (snapshot,
+        firmware, tpm, secure-boot, win11-preset, etc) operate on those
+        base VMs without the SL- prefix requirement."""
+        names: set[str] = set()
+        if self.config.base_vm:
+            names.add(self.config.base_vm)
+        for entry in (self.config.base_images or {}).values():
+            if isinstance(entry, dict):
+                base = entry.get("base_vm")
+                if isinstance(base, str) and base:
+                    names.add(base)
+        return names
+
+    def require_lab_or_base_vm(self, name: str) -> None:
+        """Relaxed version of ``require_lab_vm`` for config-only commands
+        that the user deliberately names (snapshot, firmware, tpm, etc).
+        Allows:
+          - any SL-* lab VM (same as require_lab_vm)
+          - any VM name listed in config.json as a base_vm (Win11Base,
+            UbuntuBase, etc) -- these need config for building/
+            maintaining the base image
+
+        Still refuses:
+          - PC-mode VMs (PC-* prefix) -- never touch user's personal PC VMs
+          - shell-injection attempts (via require_safe_name)
+          - any other name (so a typo doesn't silently hit someone's
+            personal VM)
+
+        This fixes a real bug: commands like `win11-preset Win11Base`
+        or `snapshot Win11Base clean` were refused by require_lab_vm,
+        which blocked finishing a base-VM build via lab.py.
+        """
+        if isinstance(name, str) and name.startswith(self.config.pc_vm_prefix):
+            raise LabError(
+                f"{name!r} is a normal-PC-mode VM (prefix "
+                f"{self.config.pc_vm_prefix!r}). Config commands still "
+                "refuse PC VMs; touch those directly with VirtualBox.")
+        if isinstance(name, str) and name.startswith(self.config.vm_prefix):
+            # A regular lab VM -- run the standard safety check
+            require_safe_name(name, self.config.vm_prefix)
+            return
+        if isinstance(name, str) and name in self._configured_base_names():
+            # A base VM named in config.json. Still sanity-check the name
+            # has no shell chars (base VMs are controlled by config, but
+            # we still want defence in depth).
+            for ch in (";", "|", "\n", "\x00", "`", "$"):
+                if ch in name:
+                    raise LabError(
+                        f"refusing base VM name with shell char {ch!r}: {name!r}")
+            return
+        # Anything else: refuse, same error as require_lab_vm so tests
+        # and callers see the same behavior for unknown names.
+        raise LabError(
+            f"Refusing to operate on unknown VM {name!r}: neither a lab VM "
+            f"(prefix {self.config.vm_prefix!r}) nor a configured base VM "
+            f"(names: {sorted(self._configured_base_names()) or ['(none)']}). "
+            "If this is a base VM you just built, add it to config.json's "
+            "`base_vm` or `base_images`; if it's meant to be a lab VM, "
+            f"prefix its name with {self.config.vm_prefix!r}.")
+
     def require_pc_vm(self, name: str) -> None:
         if isinstance(name, str) and name.startswith(self.config.vm_prefix):
             raise LabError(
@@ -838,8 +900,61 @@ class Lab:
         self.vbox.run("snapshot", name, "restore", snapshot)
         self._log("restore", name=name, snapshot=snapshot)
 
-    def snapshot(self, name: str, snapshot: str) -> None:
+    def reset(self, name: str, snapshot: str | None = None,
+              gui: bool = True, hard: bool = False) -> dict:
+        """Restore a VM to a snapshot and start it in one command --
+        the most common sandbox-lab workflow ("give me a fresh VM to
+        test in" after each detonation). Equivalent to:
+            lab.py stop NAME  (if running)
+            lab.py restore NAME clean
+            lab.py start NAME --gui
+        but one call instead of three.
+
+        ``snapshot`` defaults to the configured base snapshot
+        (``clean``), which is what the linked-clone tree points at.
+        ``hard=True`` force-poweroffs instead of ACPI if the VM is
+        running (useful when the guest is stuck or malicious).
+        """
         self.require_lab_vm(name)
+        snap = snapshot or self.config.base_snapshot
+        # Step 1: stop if running (silent no-op if already off)
+        try:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable",
+                              check=False))
+            state = info.get("VMState", "unknown")
+            if state in {"running", "paused", "stuck"}:
+                self.vbox.run(
+                    "controlvm", name,
+                    "poweroff" if hard else "acpipowerbutton",
+                    check=False)
+                # Give ACPI a moment; poweroff is instant.
+                if not hard and not self.vbox.dry_run:
+                    import time as _t
+                    for _ in range(20):
+                        _t.sleep(0.5)
+                        info = parse_machine_info(self.vbox.run(
+                            "showvminfo", name, "--machinereadable",
+                            check=False))
+                        if info.get("VMState") == "poweroff":
+                            break
+                    else:
+                        # ACPI didn't take; force it.
+                        self.vbox.run("controlvm", name, "poweroff",
+                                      check=False)
+        except LabError:
+            # showvminfo failed — keep trying the rest (restore will
+            # raise with a clearer error if the VM is in a bad state).
+            pass
+        # Step 2: restore snapshot
+        self.vbox.run("snapshot", name, "restore", snap)
+        # Step 3: start
+        self.vbox.run("startvm", name, "--type", "gui" if gui else "headless")
+        self._log("reset", name=name, snapshot=snap, gui=gui, hard=hard)
+        return {"name": name, "snapshot": snap, "gui": gui}
+
+    def snapshot(self, name: str, snapshot: str) -> None:
+        self.require_lab_or_base_vm(name)
         self.vbox.run("snapshot", name, "take", snapshot, "--description", "sandbox-lab checkpoint")
         self._log("snapshot", name=name, snapshot=snapshot)
 
@@ -2141,7 +2256,7 @@ class Lab:
         at the "This PC can't run Windows 11" screen. VM must be
         stopped (all four are boot-time settings).
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not self.vbox.dry_run:
             info = parse_machine_info(
                 self.vbox.run("showvminfo", name, "--machinereadable"))
@@ -2367,7 +2482,7 @@ class Lab:
         We look up the VM's disk path via ``showvminfo`` rather than
         requiring the user to name it.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not self.vbox.dry_run:
             info = parse_machine_info(
                 self.vbox.run("showvminfo", name, "--machinereadable"))
@@ -2534,7 +2649,7 @@ class Lab:
         analyst, by campaign, by time period -- anything a flat VM
         list gets painful for past a couple of dozen.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not groups:
             raise LabError("at least one group required (use vm_group_clear to unset)")
         for g in groups:
@@ -2551,7 +2666,7 @@ class Lab:
     def vm_group_clear(self, name: str) -> dict:
         """Remove a VM from all groups -- sets --groups to the root
         group ``/``."""
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         self.vbox.run("modifyvm", name, "--groups", "/")
         self._log("vm_group_clear", name=name)
         return {"name": name, "cleared": True}
@@ -2793,7 +2908,7 @@ class Lab:
 
         The VM must be stopped (modifyvm refuses on a running VM).
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if firmware not in {"bios", "efi", "efi32", "efi64"}:
             raise LabError(
                 f"firmware must be bios/efi/efi32/efi64, got {firmware!r}")
@@ -2817,7 +2932,7 @@ class Lab:
 
         The VM must be stopped (modifyvm refuses on a running VM).
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if chipset not in {"piix3", "ich9"}:
             raise LabError(f"chipset must be piix3/ich9, got {chipset!r}")
         if not self.vbox.dry_run:
@@ -2843,7 +2958,7 @@ class Lab:
         Up to 4 devices; any unused slot becomes ``none``. VM must be
         stopped.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not devices or len(devices) > 4:
             raise LabError(
                 f"1-4 boot devices required, got {len(devices)}")
@@ -2878,7 +2993,7 @@ class Lab:
         benchmark VM at high priority for a consistent result). This is
         a persistent setting; takes effect at next VM start.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         valid = {"default", "flat", "low", "normal", "high"}
         if priority not in valid:
             raise LabError(
@@ -2959,7 +3074,7 @@ class Lab:
         """Rename a snapshot (and optionally update its description) via
         ``VBoxManage snapshot edit``. Fills another snapshot-family gap.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         for label, val in (("old", old), ("new", new)):
             if not val or any(c in val for c in (";", "|", "\n", "\x00")):
                 raise LabError(f"invalid {label} snapshot name: {val!r}")
@@ -2978,7 +3093,7 @@ class Lab:
         namespace to avoid clashing with VirtualBox's own extradata.
 
         Pass value="" to unset the key (the same as vm_extra_unset)."""
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not key or any(c in key for c in ("\n", "\x00")):
             raise LabError(f"invalid extradata key: {key!r}")
         self.vbox.run("setextradata", name, key, value)
@@ -2991,7 +3106,7 @@ class Lab:
         for a key that's not set (VBoxManage says 'No value set!' which
         we normalize here).
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not key or any(c in key for c in ("\n", "\x00")):
             raise LabError(f"invalid extradata key: {key!r}")
         output = self.vbox.run("getextradata", name, key, check=False).strip()
@@ -3006,7 +3121,7 @@ class Lab:
         """Enumerate every extradata key/value on a VM via ``getextradata
         <name> enumerate``. Returns ``{"entries": [{"key": ..., "value":
         ...}]}``."""
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         output = self.vbox.run("getextradata", name, "enumerate", check=False)
         entries: list[dict] = []
         for line in output.splitlines():
@@ -3024,7 +3139,7 @@ class Lab:
     def vm_extra_unset(self, name: str, key: str) -> dict:
         """Delete an extradata key via ``VBoxManage setextradata <name>
         <key>`` (with no value -- VBoxManage's convention for unset)."""
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not key or any(c in key for c in ("\n", "\x00")):
             raise LabError(f"invalid extradata key: {key!r}")
         # Convention: setextradata with no value clears the key
@@ -3044,7 +3159,7 @@ class Lab:
 
         VM must be stopped (boot-time device).
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         valid = {"none", "1.2", "2.0", "host", "swtpm"}
         if tpm_type not in valid:
             raise LabError(
@@ -3071,7 +3186,7 @@ class Lab:
         them (``--secure-boot on`` implies ``--enroll-ms-keys`` for the
         first enable). VM must be stopped.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         if not self.vbox.dry_run:
             info = parse_machine_info(
                 self.vbox.run("showvminfo", name, "--machinereadable"))
@@ -3102,7 +3217,7 @@ class Lab:
         Returns ``{"name": name, "lines": [str], "current": str | None}``;
         a caller can print ``lines`` verbatim.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         snap_data = self.list_snapshots(name)
         lines: list[str] = []
         snaps = snap_data["snapshots"]
@@ -3558,7 +3673,7 @@ class Lab:
         "current": bool}`` dicts plus the raw output for callers that want
         it.
         """
-        self.require_lab_vm(name)
+        self.require_lab_or_base_vm(name)
         output = self.vbox.run("snapshot", name, "list", "--machinereadable", check=False)
         if not output.strip():
             return {"name": name, "snapshots": [], "current_uuid": None, "output": output}
@@ -7317,6 +7432,19 @@ def build_parser() -> argparse.ArgumentParser:
         elif name == "destroy":
             command.add_argument("--yes", action="store_true")
 
+    vm_reset_cmd = sub.add_parser(
+        "vm-reset", parents=[common],
+        help="restore a VM to a snapshot AND start it in one command "
+             "(the most common post-detonation workflow)",
+    )
+    vm_reset_cmd.add_argument("name")
+    vm_reset_cmd.add_argument("--snapshot", default=None,
+                                help="snapshot to restore to (default: config.base_snapshot, typically 'clean')")
+    vm_reset_cmd.add_argument("--headless", action="store_true",
+                                help="start headless instead of with a GUI window")
+    vm_reset_cmd.add_argument("--hard", action="store_true",
+                                help="if the VM is running, force-poweroff instead of ACPI")
+
     attach = sub.add_parser("attach-iso", parents=[common], help="attach a staged read-only ISO to a VM's optical drive")
     attach.add_argument("name")
     attach.add_argument("iso_path", type=Path)
@@ -8522,6 +8650,11 @@ def main(argv: list[str] | None = None) -> int:
             result = lab.screenshot(args.name, out=args.out,
                                     display=args.display)
             print(f"Screenshot of {result['name']} saved: {result['out']}")
+        elif args.command == "vm-reset":
+            result = lab.reset(args.name, snapshot=args.snapshot,
+                               gui=not args.headless, hard=args.hard)
+            print(f"{result['name']} restored to {result['snapshot']!r} "
+                  f"and started ({'gui' if result['gui'] else 'headless'})")
         elif args.command == "screenshot-timelapse":
             result = lab.screenshot_timelapse(
                 args.name, interval=args.interval, count=args.count,
