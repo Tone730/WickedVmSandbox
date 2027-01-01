@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.8.0 — 2027-01-01
+
+Completes the **Windows 11 platform stack** (TPM + Secure Boot, on
+top of the firmware + chipset wrappers from 1.7.0), adds depth to
+**isolated networking** (NAT Network + DHCP server), and fills two
+more usability gaps.
+
+**Windows 11 platform stack (these three together are what Win11
+installs refuse to proceed without):**
+
+- `lab.py tpm <vm> <none|1.2|2.0|host|swtpm>` — configure virtual
+  TPM via `modifyvm --tpm-type`. **Windows 11 needs 2.0.** Without
+  it the installer refuses at the first screen with
+  "This PC can't run Windows 11".
+- `lab.py secure-boot <vm> <on|off>` — toggle UEFI Secure Boot via
+  `modifyvm --secure-boot`. Auto-enrolls the Microsoft UEFI keys on
+  first enable so the Windows 11 installer's boot loader actually
+  validates (without enrollment, enabling Secure Boot breaks every
+  boot path).
+
+Combined with `firmware efi` + `chipset ich9` from 1.7.0, these make
+sandbox-lab capable of building a Windows 11 base VM end-to-end, not
+just Windows 10 / older Windows.
+
+**Isolated-network depth:**
+
+- `lab.py nat-network create/remove/start/stop/list` — VirtualBox NAT
+  Networks via `VBoxManage natnetwork`. These sit between per-VM NAT
+  (fully isolated from other VMs) and intnet (fully isolated from
+  everything): multiple VMs share one virtual router, can talk to
+  each other AND reach the internet through a single controllable
+  egress. Useful for multi-VM analysis scenarios where samples need
+  to talk to each other (a C2 + implant pair) but you still want a
+  controllable egress edge.
+- `lab.py dhcp-server add/remove <network>` — attach a DHCP server to
+  an internal network via `VBoxManage dhcpserver`. Without this, guests
+  on the default isolated intnet never get a DHCP lease and either
+  pick a link-local address or nothing — fine for "no network"
+  analysis, but painful when you want a realistic-looking network
+  where guests have stable IPs (which many malware families expect
+  before they'll even start their payload). Auto-derives a sensible
+  lease range from the server IP if not given.
+
+**Usability:**
+
+- `lab.py snapshot-tree <vm>` — render a VM's snapshot graph as an
+  ASCII tree with a `*` marker on the current snapshot. Complements
+  `list-snapshots` for when you want a human-readable view instead
+  of JSON.
+- `lab.py attach-empty-dvd <vm>` — attach an empty virtual DVD drive
+  via `storageattach --medium emptydrive`. Useful for clearing a
+  previously-attached sample ISO without removing the drive entirely
+  (`--medium none` detaches the whole drive, which Windows guests
+  sometimes notice as missing hardware on next boot).
+
+**Tests:** +30 new (23 functional + 7 argparse wiring). Total
+**910 tests passing** (up from 880).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+77 → 83. Version 1.7.0 → 1.8.0.
+
 ## 1.7.0 — 2027-01-01
 
 Fills in **VM configuration depth** — things that control what a
