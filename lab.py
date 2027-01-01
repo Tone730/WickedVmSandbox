@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -2080,6 +2080,257 @@ class Lab:
             entries.append(current)
         self._log("list_ostypes", count=len(entries))
         return {"ostypes": entries}
+
+    def set_firmware(self, name: str, firmware: str) -> dict:
+        """Set the firmware a VM boots with via ``VBoxManage modifyvm
+        --firmware``. Valid values (VirtualBox's own):
+        ``bios`` (default), ``efi``, ``efi32``, ``efi64``.
+
+        Critical for Windows 11 guests: Windows 11's hardware-requirement
+        check refuses to install without UEFI (plus Secure Boot + TPM 2.0,
+        which VirtualBox supports separately). The default ``bios`` also
+        breaks some modern Linux distros that expect EFI.
+
+        The VM must be stopped (modifyvm refuses on a running VM).
+        """
+        self.require_lab_vm(name)
+        if firmware not in {"bios", "efi", "efi32", "efi64"}:
+            raise LabError(
+                f"firmware must be bios/efi/efi32/efi64, got {firmware!r}")
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; modifyvm --firmware is a "
+                    "boot-time setting and cannot change on a running VM.")
+        self.vbox.run("modifyvm", name, "--firmware", firmware)
+        self._log("set_firmware", name=name, firmware=firmware)
+        return {"name": name, "firmware": firmware}
+
+    def set_chipset(self, name: str, chipset: str) -> dict:
+        """Set the virtual motherboard chipset via ``VBoxManage modifyvm
+        --chipset``. Valid values: ``piix3`` (older, default) or ``ich9``
+        (newer Intel; needed for modern Windows/Linux guests that want
+        MSI interrupts, PCIe, and for Windows 11's hardware-compatibility
+        expectations).
+
+        The VM must be stopped (modifyvm refuses on a running VM).
+        """
+        self.require_lab_vm(name)
+        if chipset not in {"piix3", "ich9"}:
+            raise LabError(f"chipset must be piix3/ich9, got {chipset!r}")
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; modifyvm --chipset is a "
+                    "boot-time setting and cannot change on a running VM.")
+        self.vbox.run("modifyvm", name, "--chipset", chipset)
+        self._log("set_chipset", name=name, chipset=chipset)
+        return {"name": name, "chipset": chipset}
+
+    def set_boot_order(self, name: str, devices: list[str]) -> dict:
+        """Set boot device order via ``VBoxManage modifyvm --boot1..4``.
+        Each device is one of: ``none``, ``floppy``, ``dvd``, ``disk``,
+        ``net``. The order of the list is the boot order.
+
+        Useful for PXE-boot analysis (``net`` first), for forcing DVD boot
+        on a base VM that has an OS installed (``dvd`` first to reinstall),
+        or for testing UEFI network-boot recovery scenarios.
+
+        Up to 4 devices; any unused slot becomes ``none``. VM must be
+        stopped.
+        """
+        self.require_lab_vm(name)
+        if not devices or len(devices) > 4:
+            raise LabError(
+                f"1-4 boot devices required, got {len(devices)}")
+        valid = {"none", "floppy", "dvd", "disk", "net"}
+        for d in devices:
+            if d not in valid:
+                raise LabError(
+                    f"boot device {d!r} not one of {sorted(valid)}")
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; boot order cannot change "
+                    "on a running VM.")
+        args = ["modifyvm", name]
+        # Pad to 4 slots so slots 3 and 4 get cleared if devices is shorter
+        padded = list(devices) + ["none"] * (4 - len(devices))
+        for i, dev in enumerate(padded, 1):
+            args.extend([f"--boot{i}", dev])
+        self.vbox.run(*args)
+        self._log("set_boot_order", name=name, devices=devices)
+        return {"name": name, "devices": list(devices)}
+
+    def set_vm_priority(self, name: str, priority: str) -> dict:
+        """Set the host-side scheduling priority of the VM process via
+        ``VBoxManage modifyvm --vmproc-priority``. Valid values:
+        ``default``, ``flat``, ``low``, ``normal``, ``high``.
+
+        Useful when you want an analysis VM to run at low priority so it
+        doesn't steal CPU from the host (or conversely, to run a
+        benchmark VM at high priority for a consistent result). This is
+        a persistent setting; takes effect at next VM start.
+        """
+        self.require_lab_vm(name)
+        valid = {"default", "flat", "low", "normal", "high"}
+        if priority not in valid:
+            raise LabError(
+                f"priority must be one of {sorted(valid)}, got {priority!r}")
+        self.vbox.run("modifyvm", name, "--vmproc-priority", priority)
+        self._log("set_vm_priority", name=name, priority=priority)
+        return {"name": name, "priority": priority}
+
+    def disk_throttle(self, name: str, mbps: int,
+                      group_name: str = "sandbox-disk-throttle") -> dict:
+        """Cap disk IO for a VM via ``VBoxManage bandwidthctl`` with
+        ``--type disk``. Useful for repro of timing-dependent malware
+        behaviour, or for testing how a sample behaves when disk writes
+        slow down (which some ransomware families detect to suspect
+        a sandbox or recovery-tool environment).
+
+        Cap is in MB/s (the VirtualBox disk-throttling unit). Attaches
+        the VM's primary disk (SATA-0-0) to the bandwidth group.
+        """
+        self.require_lab_vm(name)
+        if mbps < 1 or mbps > 10_000:
+            raise LabError(
+                f"mbps must be 1-10000, got {mbps}")
+        self.vbox.run("bandwidthctl", name, "add", group_name,
+                      "--type", "disk", "--limit", f"{mbps}M", check=False)
+        self.vbox.run("bandwidthctl", name, "set", group_name,
+                      "--limit", f"{mbps}M")
+        # Attach primary disk to the group via storageattach --bandwidthgroup
+        self.vbox.run("storageattach", name,
+                      "--storagectl", "SATA",
+                      "--port", "0", "--device", "0",
+                      "--bandwidthgroup", group_name)
+        self._log("disk_throttle", name=name, mbps=mbps, group=group_name)
+        return {
+            "name": name, "mbps": mbps, "group": group_name,
+            "note": "Cap applies to SATA-0-0 (the primary disk)."}
+
+    def disk_throttle_clear(self, name: str,
+                            group_name: str = "sandbox-disk-throttle") -> dict:
+        """Remove a disk-throttle bandwidth group from a VM. Detach the
+        disk from the group first (bandwidthctl refuses to remove a
+        group that's still referenced)."""
+        self.require_lab_vm(name)
+        self.vbox.run("storageattach", name,
+                      "--storagectl", "SATA",
+                      "--port", "0", "--device", "0",
+                      "--bandwidthgroup", "none", check=False)
+        self.vbox.run("bandwidthctl", name, "remove", group_name, check=False)
+        self._log("disk_throttle_clear", name=name, group=group_name)
+        return {"name": name, "group": group_name, "cleared": True}
+
+    def snapshot_delete(self, name: str, snapshot: str) -> dict:
+        """Delete a snapshot via ``VBoxManage snapshot delete``. Fills a
+        gap in the snapshot command family -- we had take/restore but
+        not delete. Irreversible; deleting a non-current snapshot merges
+        its delta into the parent, deleting the current snapshot
+        discards its delta.
+
+        Refuses the exact name ``clean`` (configurable via ``vm_prefix``
+        base snapshot) as a guard against accidentally nuking the base
+        snapshot a linked-clone tree depends on -- destroying that would
+        invalidate every linked clone.
+        """
+        self.require_lab_vm(name)
+        if not snapshot or any(c in snapshot for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid snapshot name: {snapshot!r}")
+        if snapshot == "clean":
+            raise LabError(
+                "Refusing to delete the 'clean' snapshot: linked clones "
+                "depend on it and deleting it invalidates the whole tree. "
+                "If you really mean to destroy it, use VBoxManage directly.")
+        self.vbox.run("snapshot", name, "delete", snapshot)
+        self._log("snapshot_delete", name=name, snapshot=snapshot)
+        return {"name": name, "snapshot": snapshot, "deleted": True}
+
+    def snapshot_rename(self, name: str, old: str, new: str,
+                        description: str | None = None) -> dict:
+        """Rename a snapshot (and optionally update its description) via
+        ``VBoxManage snapshot edit``. Fills another snapshot-family gap.
+        """
+        self.require_lab_vm(name)
+        for label, val in (("old", old), ("new", new)):
+            if not val or any(c in val for c in (";", "|", "\n", "\x00")):
+                raise LabError(f"invalid {label} snapshot name: {val!r}")
+        args = ["snapshot", name, "edit", old, "--name", new]
+        if description is not None:
+            args.extend(["--description", description])
+        self.vbox.run(*args)
+        self._log("snapshot_rename", name=name, old=old, new=new)
+        return {"name": name, "old": old, "new": new}
+
+    def vm_extra_set(self, name: str, key: str, value: str) -> dict:
+        """Set a custom key/value pair on a VM via ``VBoxManage
+        setextradata``. Useful for attaching analysis metadata to a VM
+        that survives snapshots (unlike guestproperty, which only lives
+        for the running session). Common keys use ``sandbox-lab/...``
+        namespace to avoid clashing with VirtualBox's own extradata.
+
+        Pass value="" to unset the key (the same as vm_extra_unset)."""
+        self.require_lab_vm(name)
+        if not key or any(c in key for c in ("\n", "\x00")):
+            raise LabError(f"invalid extradata key: {key!r}")
+        self.vbox.run("setextradata", name, key, value)
+        self._log("vm_extra_set", name=name, key=key)
+        return {"name": name, "key": key, "value": value}
+
+    def vm_extra_get(self, name: str, key: str) -> dict:
+        """Read a custom extradata key via ``VBoxManage getextradata``.
+        Returns ``{"key": ..., "value": str | None}`` -- value is None
+        for a key that's not set (VBoxManage says 'No value set!' which
+        we normalize here).
+        """
+        self.require_lab_vm(name)
+        if not key or any(c in key for c in ("\n", "\x00")):
+            raise LabError(f"invalid extradata key: {key!r}")
+        output = self.vbox.run("getextradata", name, key, check=False).strip()
+        # VBoxManage prints "Value: <val>" or "No value set!" or "Key '<k>' does not exist"
+        value: str | None = None
+        if output.startswith("Value: "):
+            value = output[len("Value: "):].rstrip()
+        self._log("vm_extra_get", name=name, key=key, found=value is not None)
+        return {"name": name, "key": key, "value": value}
+
+    def vm_extra_list(self, name: str) -> dict:
+        """Enumerate every extradata key/value on a VM via ``getextradata
+        <name> enumerate``. Returns ``{"entries": [{"key": ..., "value":
+        ...}]}``."""
+        self.require_lab_vm(name)
+        output = self.vbox.run("getextradata", name, "enumerate", check=False)
+        entries: list[dict] = []
+        for line in output.splitlines():
+            # Format: "Key: <k>, Value: <v>"
+            if line.startswith("Key: "):
+                try:
+                    _, rest = line.split("Key: ", 1)
+                    key, rest = rest.split(", Value: ", 1)
+                    entries.append({"key": key, "value": rest})
+                except ValueError:
+                    continue
+        self._log("vm_extra_list", name=name, count=len(entries))
+        return {"name": name, "entries": entries}
+
+    def vm_extra_unset(self, name: str, key: str) -> dict:
+        """Delete an extradata key via ``VBoxManage setextradata <name>
+        <key>`` (with no value -- VBoxManage's convention for unset)."""
+        self.require_lab_vm(name)
+        if not key or any(c in key for c in ("\n", "\x00")):
+            raise LabError(f"invalid extradata key: {key!r}")
+        # Convention: setextradata with no value clears the key
+        self.vbox.run("setextradata", name, key)
+        self._log("vm_extra_unset", name=name, key=key)
+        return {"name": name, "key": key, "unset": True}
 
     def metrics_setup(self, name: str, period_seconds: int = 5,
                       samples_to_keep: int = 1200) -> dict:
@@ -5302,6 +5553,80 @@ def build_parser() -> argparse.ArgumentParser:
         help="list VirtualBox OS type strings that `build-base --os-type` accepts",
     )
 
+    firmware_cmd = sub.add_parser(
+        "firmware", parents=[common],
+        help="set VM firmware (bios/efi/efi32/efi64); required for Windows 11 guests",
+    )
+    firmware_cmd.add_argument("name")
+    firmware_cmd.add_argument("firmware", choices=["bios", "efi", "efi32", "efi64"])
+
+    chipset_cmd = sub.add_parser(
+        "chipset", parents=[common],
+        help="set VM chipset (piix3 default, ich9 for modern guests / Windows 11)",
+    )
+    chipset_cmd.add_argument("name")
+    chipset_cmd.add_argument("chipset", choices=["piix3", "ich9"])
+
+    boot_order_cmd = sub.add_parser(
+        "boot-order", parents=[common],
+        help="set VM boot device priority (modifyvm --boot1..4)",
+    )
+    boot_order_cmd.add_argument("name")
+    boot_order_cmd.add_argument("devices", nargs="+",
+                                 choices=["none", "floppy", "dvd", "disk", "net"],
+                                 help="boot devices in order; 1-4 of: none, floppy, dvd, disk, net")
+
+    vm_prio_cmd = sub.add_parser(
+        "vm-priority", parents=[common],
+        help="set host-side scheduling priority of the VM process",
+    )
+    vm_prio_cmd.add_argument("name")
+    vm_prio_cmd.add_argument("priority",
+                              choices=["default", "flat", "low", "normal", "high"])
+
+    disk_throttle_cmd = sub.add_parser(
+        "disk-throttle", parents=[common],
+        help="cap a VM's disk I/O rate (VBoxManage bandwidthctl --type disk)",
+    )
+    disk_throttle_cmd.add_argument("name")
+    disk_throttle_cmd.add_argument("--mbps", type=int, required=True,
+                                    help="disk I/O cap in MB/s (1-10000)")
+
+    disk_throttle_clear_cmd = sub.add_parser(
+        "disk-throttle-clear", parents=[common],
+        help="remove a disk-throttle bandwidth group from a VM",
+    )
+    disk_throttle_clear_cmd.add_argument("name")
+
+    snap_del_cmd = sub.add_parser(
+        "snapshot-delete", parents=[common],
+        help="delete a snapshot (refuses 'clean' to protect linked-clone trees)",
+    )
+    snap_del_cmd.add_argument("name")
+    snap_del_cmd.add_argument("snapshot")
+
+    snap_rn_cmd = sub.add_parser(
+        "snapshot-rename", parents=[common],
+        help="rename a snapshot and optionally update its description",
+    )
+    snap_rn_cmd.add_argument("name")
+    snap_rn_cmd.add_argument("old")
+    snap_rn_cmd.add_argument("new")
+    snap_rn_cmd.add_argument("--description", default=None)
+
+    vm_extra_cmd = sub.add_parser(
+        "vm-extra", parents=[common],
+        help="custom key/value metadata on a VM (VBoxManage setextradata/getextradata)",
+    )
+    vm_extra_cmd.add_argument("action", choices=["get", "set", "unset", "list"])
+    vm_extra_cmd.add_argument("name")
+    vm_extra_cmd.add_argument("key", nargs="?", default=None,
+                               help="extradata key (required for get/set/unset)")
+    vm_extra_cmd.add_argument("value", nargs="?", default=None,
+                               help="value to set (required for set)")
+    vm_extra_cmd.add_argument("--json", action="store_true",
+                               help="emit JSON (applies to list/get)")
+
     metrics_cmd = sub.add_parser(
         "metrics", parents=[common],
         help="host-side telemetry from the hypervisor (CPU/RAM/disk/net); setup or query",
@@ -6062,6 +6387,66 @@ def main(argv: list[str] | None = None) -> int:
             for entry in result["ostypes"]:
                 bits = " (64-bit)" if entry["64bit"] else " (32-bit)"
                 print(f"{entry['id']:<24} {entry['description']}{bits}")
+        elif args.command == "firmware":
+            result = lab.set_firmware(args.name, args.firmware)
+            print(f"{result['name']} firmware set to {result['firmware']}")
+        elif args.command == "chipset":
+            result = lab.set_chipset(args.name, args.chipset)
+            print(f"{result['name']} chipset set to {result['chipset']}")
+        elif args.command == "boot-order":
+            result = lab.set_boot_order(args.name, args.devices)
+            print(f"{result['name']} boot order set to: "
+                  f"{', '.join(result['devices'])}")
+        elif args.command == "vm-priority":
+            result = lab.set_vm_priority(args.name, args.priority)
+            print(f"{result['name']} VM process priority set to {result['priority']}")
+        elif args.command == "disk-throttle":
+            result = lab.disk_throttle(args.name, args.mbps)
+            print(f"Disk throttle on {result['name']}: "
+                  f"{result['mbps']} MB/s ({result['group']})")
+            print(result["note"])
+        elif args.command == "disk-throttle-clear":
+            result = lab.disk_throttle_clear(args.name)
+            print(f"Disk throttle cleared from {result['name']} "
+                  f"(group {result['group']} removed)")
+        elif args.command == "snapshot-delete":
+            result = lab.snapshot_delete(args.name, args.snapshot)
+            print(f"Snapshot {result['snapshot']!r} deleted from {result['name']}")
+        elif args.command == "snapshot-rename":
+            result = lab.snapshot_rename(args.name, args.old, args.new,
+                                         description=args.description)
+            print(f"Snapshot {result['old']!r} -> {result['new']!r} on {result['name']}")
+        elif args.command == "vm-extra":
+            if args.action == "set":
+                if args.key is None or args.value is None:
+                    raise LabError("`vm-extra set` requires a key and value")
+                result = lab.vm_extra_set(args.name, args.key, args.value)
+                print(f"{result['name']}: set {result['key']}={result['value']!r}")
+            elif args.action == "get":
+                if args.key is None:
+                    raise LabError("`vm-extra get` requires a key")
+                result = lab.vm_extra_get(args.name, args.key)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                elif result["value"] is None:
+                    print(f"(no value set for {result['key']!r} on {result['name']})")
+                    return 2
+                else:
+                    print(result["value"])
+            elif args.action == "unset":
+                if args.key is None:
+                    raise LabError("`vm-extra unset` requires a key")
+                result = lab.vm_extra_unset(args.name, args.key)
+                print(f"{result['name']}: unset {result['key']}")
+            else:  # list
+                result = lab.vm_extra_list(args.name)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                elif not result["entries"]:
+                    print(f"(no extradata on {result['name']})")
+                else:
+                    for entry in result["entries"]:
+                        print(f"{entry['key']}={entry['value']}")
         elif args.command == "metrics":
             if args.action == "setup":
                 result = lab.metrics_setup(

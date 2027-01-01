@@ -1930,6 +1930,231 @@ class ListOstypesTests(unittest.TestCase):
         self.assertEqual(result["ostypes"], [])
 
 
+class FirmwareChipsetBootOrderTests(unittest.TestCase):
+    """VM configuration-depth wrappers: firmware, chipset, boot-order,
+    vm-priority, disk-throttle, snapshot-delete/rename, vm-extra."""
+
+    def _lab(self, state="poweroff", extradata_output=""):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                if args[0] == "getextradata":
+                    return extradata_output
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    # firmware
+    def test_set_firmware_efi(self):
+        lab, calls = self._lab()
+        result = lab.set_firmware("SL-demo", "efi")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--firmware", modify)
+        self.assertIn("efi", modify)
+        self.assertEqual(result["firmware"], "efi")
+
+    def test_set_firmware_rejects_invalid(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_firmware("SL-demo", "grub")
+
+    def test_set_firmware_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError):
+            lab.set_firmware("SL-demo", "efi")
+
+    def test_set_firmware_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_firmware("PersonalVM", "efi")
+
+    # chipset
+    def test_set_chipset_ich9(self):
+        lab, calls = self._lab()
+        result = lab.set_chipset("SL-demo", "ich9")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--chipset", modify)
+        self.assertIn("ich9", modify)
+        self.assertEqual(result["chipset"], "ich9")
+
+    def test_set_chipset_rejects_invalid(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_chipset("SL-demo", "q35")
+
+    def test_set_chipset_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError):
+            lab.set_chipset("SL-demo", "ich9")
+
+    # boot-order
+    def test_set_boot_order_pads_to_4_slots(self):
+        lab, calls = self._lab()
+        lab.set_boot_order("SL-demo", ["dvd", "disk"])
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--boot1", modify)
+        self.assertIn("dvd", modify)
+        self.assertIn("--boot2", modify)
+        self.assertIn("disk", modify)
+        self.assertIn("--boot3", modify)
+        self.assertIn("--boot4", modify)
+        none_count = sum(1 for x in modify if x == "none")
+        self.assertEqual(none_count, 2)  # slots 3 and 4
+
+    def test_set_boot_order_rejects_empty(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_boot_order("SL-demo", [])
+
+    def test_set_boot_order_rejects_too_many(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_boot_order("SL-demo",
+                ["disk", "dvd", "net", "floppy", "none"])
+
+    def test_set_boot_order_rejects_invalid_device(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_boot_order("SL-demo", ["usb"])
+
+    # vm-priority
+    def test_set_vm_priority_low(self):
+        lab, calls = self._lab()
+        result = lab.set_vm_priority("SL-demo", "low")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--vmproc-priority", modify)
+        self.assertIn("low", modify)
+        self.assertEqual(result["priority"], "low")
+
+    def test_set_vm_priority_rejects_invalid(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.set_vm_priority("SL-demo", "realtime")
+
+    # disk-throttle
+    def test_disk_throttle_creates_disk_group_and_attaches(self):
+        lab, calls = self._lab()
+        result = lab.disk_throttle("SL-demo", mbps=50)
+        bw_set = next(c for c in calls if c[0] == "bandwidthctl" and "set" in c)
+        self.assertIn("--limit", bw_set)
+        self.assertIn("50M", bw_set)
+        bw_add = next(c for c in calls if c[0] == "bandwidthctl" and "add" in c)
+        self.assertIn("--type", bw_add)
+        self.assertIn("disk", bw_add)
+        attach = next(c for c in calls if c[0] == "storageattach")
+        self.assertIn("--bandwidthgroup", attach)
+        self.assertEqual(result["mbps"], 50)
+
+    def test_disk_throttle_rejects_out_of_range(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.disk_throttle("SL-demo", mbps=0)
+        with self.assertRaises(LabError):
+            lab.disk_throttle("SL-demo", mbps=20_000)
+
+    def test_disk_throttle_clear_detaches_then_removes(self):
+        lab, calls = self._lab()
+        lab.disk_throttle_clear("SL-demo")
+        verbs = [c[0] for c in calls]
+        self.assertLess(verbs.index("storageattach"),
+                        verbs.index("bandwidthctl"))
+
+    # snapshot-delete
+    def test_snapshot_delete_issues_snapshot_delete(self):
+        lab, calls = self._lab()
+        lab.snapshot_delete("SL-demo", "pre-payload")
+        snap = next(c for c in calls if c[0] == "snapshot")
+        self.assertIn("delete", snap)
+        self.assertIn("pre-payload", snap)
+
+    def test_snapshot_delete_refuses_clean(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.snapshot_delete("SL-demo", "clean")
+        self.assertIn("linked clones", str(ctx.exception))
+
+    def test_snapshot_delete_rejects_shell_chars(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.snapshot_delete("SL-demo", "x;rm -rf /")
+
+    # snapshot-rename
+    def test_snapshot_rename_issues_snapshot_edit(self):
+        lab, calls = self._lab()
+        lab.snapshot_rename("SL-demo", "clean", "clean-old")
+        snap = next(c for c in calls if c[0] == "snapshot")
+        self.assertIn("edit", snap)
+        self.assertIn("clean", snap)
+        self.assertIn("--name", snap)
+        self.assertIn("clean-old", snap)
+
+    def test_snapshot_rename_passes_description(self):
+        lab, calls = self._lab()
+        lab.snapshot_rename("SL-demo", "a", "b", description="renamed")
+        snap = next(c for c in calls if c[0] == "snapshot")
+        self.assertIn("--description", snap)
+        self.assertIn("renamed", snap)
+
+    # vm-extra
+    def test_vm_extra_set(self):
+        lab, calls = self._lab()
+        result = lab.vm_extra_set("SL-demo", "sandbox-lab/case", "INC-42")
+        extra = next(c for c in calls if c[0] == "setextradata")
+        self.assertEqual(extra, ["setextradata", "SL-demo",
+                                 "sandbox-lab/case", "INC-42"])
+        self.assertEqual(result["value"], "INC-42")
+
+    def test_vm_extra_get_returns_value(self):
+        lab, _ = self._lab(extradata_output="Value: INC-42\n")
+        result = lab.vm_extra_get("SL-demo", "sandbox-lab/case")
+        self.assertEqual(result["value"], "INC-42")
+
+    def test_vm_extra_get_returns_none_when_unset(self):
+        lab, _ = self._lab(extradata_output="No value set!\n")
+        result = lab.vm_extra_get("SL-demo", "sandbox-lab/missing")
+        self.assertIsNone(result["value"])
+
+    def test_vm_extra_list_parses_enumerate_output(self):
+        lab, _ = self._lab(extradata_output=(
+            "Key: sandbox-lab/case, Value: INC-42\n"
+            "Key: sandbox-lab/analyst, Value: jane.doe\n"
+        ))
+        result = lab.vm_extra_list("SL-demo")
+        self.assertEqual(len(result["entries"]), 2)
+        self.assertEqual(result["entries"][0]["key"], "sandbox-lab/case")
+        self.assertEqual(result["entries"][0]["value"], "INC-42")
+
+    def test_vm_extra_unset_calls_setextradata_no_value(self):
+        lab, calls = self._lab()
+        lab.vm_extra_unset("SL-demo", "sandbox-lab/case")
+        extra = next(c for c in calls if c[0] == "setextradata")
+        # No value arg -- VBoxManage's convention for clearing the key
+        self.assertEqual(extra, ["setextradata", "SL-demo",
+                                 "sandbox-lab/case"])
+
+    def test_vm_extra_rejects_invalid_key(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.vm_extra_set("SL-demo", "bad\nkey", "v")
+        with self.assertRaises(LabError):
+            lab.vm_extra_get("SL-demo", "bad\x00key")
+
+    def test_vm_extra_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.vm_extra_set("PersonalVM", "k", "v")
+        with self.assertRaises(LabError):
+            lab.vm_extra_get("PersonalVM", "k")
+        with self.assertRaises(LabError):
+            lab.vm_extra_unset("PersonalVM", "k")
+        with self.assertRaises(LabError):
+            lab.vm_extra_list("PersonalVM")
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -2045,6 +2270,65 @@ class NewSubcommandArgparseTests(unittest.TestCase):
     def test_list_ostypes_parses(self):
         args = self.parser.parse_args(["list-ostypes"])
         self.assertEqual(args.command, "list-ostypes")
+
+    def test_firmware_parses(self):
+        args = self.parser.parse_args(["firmware", "SL-demo", "efi"])
+        self.assertEqual(args.command, "firmware")
+        self.assertEqual(args.firmware, "efi")
+
+    def test_chipset_parses(self):
+        args = self.parser.parse_args(["chipset", "SL-demo", "ich9"])
+        self.assertEqual(args.command, "chipset")
+        self.assertEqual(args.chipset, "ich9")
+
+    def test_boot_order_parses(self):
+        args = self.parser.parse_args([
+            "boot-order", "SL-demo", "dvd", "disk", "net",
+        ])
+        self.assertEqual(args.command, "boot-order")
+        self.assertEqual(args.devices, ["dvd", "disk", "net"])
+
+    def test_vm_priority_parses(self):
+        args = self.parser.parse_args(["vm-priority", "SL-demo", "low"])
+        self.assertEqual(args.command, "vm-priority")
+        self.assertEqual(args.priority, "low")
+
+    def test_disk_throttle_parses(self):
+        args = self.parser.parse_args([
+            "disk-throttle", "SL-demo", "--mbps", "50",
+        ])
+        self.assertEqual(args.command, "disk-throttle")
+        self.assertEqual(args.mbps, 50)
+
+    def test_disk_throttle_clear_parses(self):
+        args = self.parser.parse_args(["disk-throttle-clear", "SL-demo"])
+        self.assertEqual(args.command, "disk-throttle-clear")
+
+    def test_snapshot_delete_parses(self):
+        args = self.parser.parse_args([
+            "snapshot-delete", "SL-demo", "pre-payload",
+        ])
+        self.assertEqual(args.command, "snapshot-delete")
+        self.assertEqual(args.snapshot, "pre-payload")
+
+    def test_snapshot_rename_parses(self):
+        args = self.parser.parse_args([
+            "snapshot-rename", "SL-demo", "old", "new",
+            "--description", "after changes",
+        ])
+        self.assertEqual(args.command, "snapshot-rename")
+        self.assertEqual(args.old, "old")
+        self.assertEqual(args.new, "new")
+        self.assertEqual(args.description, "after changes")
+
+    def test_vm_extra_parses(self):
+        args = self.parser.parse_args([
+            "vm-extra", "set", "SL-demo", "sandbox-lab/case", "INC-42",
+        ])
+        self.assertEqual(args.command, "vm-extra")
+        self.assertEqual(args.action, "set")
+        self.assertEqual(args.key, "sandbox-lab/case")
+        self.assertEqual(args.value, "INC-42")
 
 
 if __name__ == "__main__":

@@ -39,7 +39,9 @@ _sandbox_lab_complete() {
         sinkhole panel tune audit setup mcp-server status menu dashboard \
         build-base record-start record-stop export metrics \
         disk-peek throttle throttle-clear guest-info cpu-profile \
-        list-snapshots host-info verify-ova list-ostypes"
+        list-snapshots host-info verify-ova list-ostypes \
+        firmware chipset boot-order vm-priority disk-throttle \
+        disk-throttle-clear snapshot-delete snapshot-rename vm-extra"
 
     local global_flags="--config --dry-run --no-color --version --help"
 
