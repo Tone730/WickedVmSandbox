@@ -31,7 +31,7 @@ $script:SandboxLabCommands = @(
     'nat-network', 'dhcp-server',
     'repro', 'import', 'win11-preset', 'clone-full', 'hostonly', 'profile',
     'screenshot', 'screenshot-timelapse', 'disk-compact', 'vm-group',
-    'compare-runs'
+    'compare-runs', 'audit-search', 'audit-export', 'ioc-extract'
 )
 
 $script:SandboxLabGlobalFlags = @(

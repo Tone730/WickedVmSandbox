@@ -95,7 +95,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -7137,6 +7137,51 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument("--limit", type=int, default=20,
                             help="number of recent entries to show (must be >= 1)")
 
+    audit_search_cmd = sub.add_parser(
+        "audit-search", parents=[common],
+        help="filter audit log by action / VM name / time range",
+    )
+    audit_search_cmd.add_argument("--action", default=None,
+                                   help="match only this action (e.g. 'create', 'panic')")
+    audit_search_cmd.add_argument("--name", default=None,
+                                   help="match only this VM name (e.g. SL-test1)")
+    audit_search_cmd.add_argument("--since", default=None,
+                                   help="ISO-8601 UTC timestamp; only records at/after this moment")
+    audit_search_cmd.add_argument("--until", default=None,
+                                   help="ISO-8601 UTC timestamp; only records at/before this moment")
+    audit_search_cmd.add_argument("--limit", type=int, default=100,
+                                   help="max records to return (default 100)")
+    audit_search_cmd.add_argument("--json", action="store_true",
+                                   help="emit JSON (one array) instead of one line per record")
+
+    audit_export_cmd = sub.add_parser(
+        "audit-export", parents=[common],
+        help="export audit log (filtered) to JSONL or CSV for archival / handoff",
+    )
+    audit_export_cmd.add_argument("--out", type=Path, required=True,
+                                    help="output file path; .csv or .jsonl by convention")
+    audit_export_cmd.add_argument("--fmt", choices=["jsonl", "csv"],
+                                    default=None,
+                                    help="output format; default: infer from --out extension")
+    audit_export_cmd.add_argument("--action", default=None)
+    audit_export_cmd.add_argument("--name", default=None)
+    audit_export_cmd.add_argument("--since", default=None)
+    audit_export_cmd.add_argument("--until", default=None)
+
+    ioc_extract_cmd = sub.add_parser(
+        "ioc-extract", parents=[common],
+        help="extract IOCs from a pcap and export as MISP/STIX/Suricata/flat list",
+    )
+    ioc_extract_cmd.add_argument("pcap", type=Path,
+                                   help="pcap file to extract IOCs from (pcap-summary runs first)")
+    ioc_extract_cmd.add_argument("--out", type=Path, required=True,
+                                   help="output file")
+    ioc_extract_cmd.add_argument("--fmt", choices=["misp", "stix", "suricata", "flat"],
+                                   default="misp",
+                                   help="output format (default: misp event JSON)")
+    ioc_extract_cmd.add_argument("--info", default="sandbox-lab extracted IOCs",
+                                   help="MISP event 'info' field (misp only)")
+
     setup_cmd = sub.add_parser(
         "setup", parents=[common], help="guided first-run setup: checks VBoxManage, creates config.json, optional VirusTotal key")
     setup_cmd.add_argument("--vt-key", default=None,
@@ -7441,6 +7486,75 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "audit":
             for entry in _audit_tail(args.limit):
                 print(json.dumps(entry))
+            return 0
+        if args.command == "audit-search":
+            log = audit_log()
+            records = log.search(
+                action=args.action, name=args.name,
+                since_utc=args.since, until_utc=args.until,
+                limit=args.limit)
+            if args.json:
+                print(json.dumps(records, indent=2, default=str))
+            else:
+                for record in records:
+                    print(json.dumps(record, sort_keys=True, default=str))
+                if not records:
+                    print("(no matching records)")
+            return 0
+        if args.command == "audit-export":
+            log = audit_log()
+            fmt = args.fmt
+            if fmt is None:
+                # Infer from filename
+                suffix = args.out.suffix.lower().lstrip(".")
+                if suffix in ("jsonl", "ndjson", "json"):
+                    fmt = "jsonl"
+                elif suffix in ("csv", "tsv"):
+                    fmt = "csv"
+                else:
+                    raise LabError(
+                        f"Could not infer format from {args.out.suffix!r}; "
+                        "pass --fmt jsonl or --fmt csv explicitly.")
+            if fmt == "jsonl":
+                result = log.export_jsonl(
+                    args.out, action=args.action, name=args.name,
+                    since_utc=args.since, until_utc=args.until)
+            else:
+                result = log.export_csv(
+                    args.out, action=args.action, name=args.name,
+                    since_utc=args.since, until_utc=args.until)
+            print(f"Exported {result['records']} record(s) to {result['path']}")
+            return 0
+        if args.command == "ioc-extract":
+            # Run pcap-summary to get a structured summary dict, then
+            # hand it to ioc_export for the requested output format.
+            # All pure-Python; no VBoxManage needed.
+            import pcap_summary as _ps
+            import ioc_export as _iocx
+            try:
+                summary = _ps.summarize_pcap(args.pcap)
+            except (FileNotFoundError, ValueError) as exc:
+                raise LabError(f"could not summarize pcap: {exc}") from None
+            if args.fmt == "misp":
+                out_obj = _iocx.to_misp_event(summary, info=args.info)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(
+                    json.dumps(out_obj, indent=2), encoding="utf-8")
+            elif args.fmt == "stix":
+                out_obj = _iocx.to_stix_bundle(summary)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(
+                    json.dumps(out_obj, indent=2), encoding="utf-8")
+            elif args.fmt == "suricata":
+                text = _iocx.to_suricata_rules(summary)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(text, encoding="utf-8")
+            else:  # flat
+                lines = _iocx.to_flat_list(summary)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text("\n".join(lines) + "\n",
+                                    encoding="utf-8")
+            print(f"IOCs extracted from {args.pcap} -> {args.out} ({args.fmt})")
             return 0
         if args.command == "status":
             return cmd_status(config)

@@ -72,5 +72,167 @@ class AuditLogTests(unittest.TestCase):
             self.assertFalse((log_dir / "audit.jsonl.1").exists())
 
 
+class AuditSearchTests(unittest.TestCase):
+    """Filter audit records by action / VM / time range."""
+
+    def _populate(self, log):
+        # Craft records with controlled utc strings so time-range tests
+        # are deterministic. log.log() overrides utc with now(), so
+        # write raw JSONL instead.
+        records = [
+            {"utc": "2027-01-01T08:00:00+00:00", "action": "create", "name": "SL-a"},
+            {"utc": "2027-01-01T08:15:00+00:00", "action": "start", "name": "SL-a"},
+            {"utc": "2027-01-01T09:00:00+00:00", "action": "create", "name": "SL-b"},
+            {"utc": "2027-01-01T09:30:00+00:00", "action": "destroy", "name": "SL-a"},
+            {"utc": "2027-01-01T10:00:00+00:00", "action": "panic"},
+        ]
+        log.log_dir.mkdir(parents=True, exist_ok=True)
+        log.path.write_text(
+            "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
+            encoding="utf-8")
+
+    def test_search_by_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            results = log.search(action="create")
+            self.assertEqual(len(results), 2)
+            self.assertTrue(all(r["action"] == "create" for r in results))
+
+    def test_search_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            results = log.search(name="SL-a")
+            self.assertEqual(len(results), 3)
+            self.assertTrue(all(r.get("name") == "SL-a" for r in results))
+
+    def test_search_by_time_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            results = log.search(
+                since_utc="2027-01-01T09:00:00+00:00",
+                until_utc="2027-01-01T09:45:00+00:00")
+            self.assertEqual(len(results), 2)
+            actions = sorted(r["action"] for r in results)
+            self.assertEqual(actions, ["create", "destroy"])
+
+    def test_search_combined_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            results = log.search(action="create", name="SL-a")
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["name"], "SL-a")
+            self.assertEqual(results[0]["action"], "create")
+
+    def test_search_newest_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            results = log.search()
+            # Newest first
+            self.assertEqual(results[0]["action"], "panic")
+            self.assertEqual(results[-1]["action"], "create")
+
+    def test_search_no_matches_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            self.assertEqual(log.search(action="never-existed"), [])
+
+    def test_search_rejects_bad_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            with self.assertRaises(ValueError):
+                log.search(limit=-1)
+            with self.assertRaises(ValueError):
+                log.search(limit="not-a-number")
+
+    def test_search_reads_rotated_tier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            log = AuditLog(log_dir)
+            # Populate rotated tier
+            log_dir.mkdir(parents=True, exist_ok=True)
+            (log_dir / "audit.jsonl.1").write_text(
+                json.dumps({"utc": "2027-01-01T07:00:00+00:00",
+                            "action": "old-rotated"}) + "\n",
+                encoding="utf-8")
+            # And populate current
+            log.log("new-current", name="SL-a")
+            results = log.search()
+            actions = [r["action"] for r in results]
+            self.assertIn("old-rotated", actions)
+            self.assertIn("new-current", actions)
+
+
+class AuditExportTests(unittest.TestCase):
+    def _populate(self, log):
+        records = [
+            {"utc": "2027-01-01T08:00:00+00:00", "action": "create",
+             "name": "SL-a", "network": "isolated"},
+            {"utc": "2027-01-01T09:00:00+00:00", "action": "destroy",
+             "name": "SL-a"},
+        ]
+        log.log_dir.mkdir(parents=True, exist_ok=True)
+        log.path.write_text(
+            "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
+            encoding="utf-8")
+
+    def test_export_jsonl_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            out = Path(tmp) / "out.jsonl"
+            result = log.export_jsonl(out)
+            self.assertEqual(result["records"], 2)
+            lines = out.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            for line in lines:
+                self.assertIn("action", json.loads(line))
+
+    def test_export_jsonl_filtered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            out = Path(tmp) / "out.jsonl"
+            result = log.export_jsonl(out, action="destroy")
+            self.assertEqual(result["records"], 1)
+
+    def test_export_csv_has_header_and_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            out = Path(tmp) / "out.csv"
+            result = log.export_csv(out)
+            self.assertEqual(result["records"], 2)
+            csv_text = out.read_text().splitlines()
+            # First two columns are always utc,action
+            self.assertTrue(csv_text[0].startswith("utc,action"))
+            # Data rows
+            self.assertEqual(len(csv_text), 3)
+
+    def test_export_csv_serializes_nested_values(self):
+        import csv as _csv
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            log_dir = Path(tmp)
+            log_dir.mkdir(exist_ok=True)
+            # A record with nested data
+            log.path.write_text(
+                json.dumps({"utc": "2027-01-01T08:00:00+00:00",
+                            "action": "x", "nested": {"a": 1}}) + "\n",
+                encoding="utf-8")
+            out = Path(tmp) / "out.csv"
+            log.export_csv(out)
+            # Read back through csv: the nested cell is a JSON string
+            with out.open() as handle:
+                rows = list(_csv.DictReader(handle))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows[0]["nested"]), {"a": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

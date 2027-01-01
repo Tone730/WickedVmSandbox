@@ -291,3 +291,145 @@ fake alerts and ransom notes afterwards.
   alongside classic `yara`. **oletools (`olevba`)** — deeper macro
   analysis; `pip install oletools`.
 - Check each project's license before redistributing rules.
+
+## Expanded surface (1.4.0 → 1.12.0)
+
+The tool has grown a lot since the original guide. This section groups
+the newer commands by what job they do. Run any of them with `--help`
+for the full flag list.
+
+### Building a base VM unattended
+
+- **`lab.py build-base --iso Win11.iso --os-type Windows11_64
+  --name Win11Base`** — drives `VBoxManage unattended install` to
+  build a Windows / Linux / RHEL-family base VM from an install ISO
+  without the 45-minute interactive click-through. When it shuts down
+  by itself, `snapshot <name> clean` and you're ready.
+- **`lab.py list-ostypes`** — enumerate the `--os-type` strings
+  VirtualBox accepts so you don't have to grep for the right one.
+- **`lab.py win11-preset <vm>`** — one-shot set of the four settings
+  Windows 11's HW-requirement check demands (EFI + ICH9 + TPM 2.0 +
+  Secure Boot with Microsoft UEFI key enrollment). Equivalent to the
+  four individual commands below in sequence.
+- **`lab.py firmware <vm> <bios|efi|efi32|efi64>`** — `modifyvm
+  --firmware`. Windows 11 needs `efi`.
+- **`lab.py chipset <vm> <piix3|ich9>`** — `modifyvm --chipset`.
+- **`lab.py tpm <vm> <none|1.2|2.0|host|swtpm>`** — `modifyvm
+  --tpm-type`. Windows 11 needs `2.0`.
+- **`lab.py secure-boot <vm> <on|off>`** — `modifyvm --secure-boot`;
+  `on` auto-enrolls Microsoft UEFI keys.
+- **`lab.py boot-order <vm> <dev1> [dev2] [dev3] [dev4]`** — set boot
+  device priority. Devices: `none`, `floppy`, `dvd`, `disk`, `net`.
+
+### Evidence capture during/after a run
+
+- **`lab.py screenshot <vm> [--out PATH]`** — PNG of the guest's live
+  framebuffer. Major missing capability in any earlier version.
+- **`lab.py screenshot-timelapse <vm> --interval 5 --count 12`** — a
+  stable-ordered series of screenshots (default 12×5s=60s). External
+  tools can concatenate to an MP4.
+- **`lab.py record-start <vm>`** / **`record-stop <vm>`** — VirtualBox
+  session recording to a `.webm` file; persistent across boots.
+- **`lab.py memdump <vm>`** — live RAM to an ELF64 core file
+  (Volatility-compatible).
+- **`lab.py disk-peek <vm> --offset O --length N`** — read raw bytes
+  from a stopped VM's VDI without booting (dead-disk forensics).
+- **`lab.py guest-info <vm>`** — read IP/OS/Additions status from
+  what the guest publishes via Guest Additions; no guest exec.
+- **`lab.py metrics setup/query <vm>`** — host-side CPU/RAM/disk/net
+  telemetry.
+
+### Network isolation choices
+
+- **`lab.py nat-network create/remove/start/stop/list`** — NAT
+  Networks sit between per-VM NAT (guest-to-guest isolated) and
+  intnet (fully isolated): multiple VMs share a virtual router, can
+  talk to each other AND reach the internet through one controllable
+  egress. Good for multi-VM scenarios (C2 + implant).
+- **`lab.py dhcp-server add/remove <network>`** — attach DHCP to an
+  isolated intnet so guests get real leases. Many malware families
+  require a plausible network before they'll start.
+- **`lab.py hostonly create/remove/list`** — host-only interface;
+  guests talk to host AND each other, NOT internet. For
+  host-resident instrumentation without egress risk.
+- **`lab.py throttle <vm> --down Kbps --up Kbps`** /
+  **`throttle-clear`** — cap NIC bandwidth to test behavior on slow
+  links.
+- **`lab.py disk-throttle <vm> --mbps N`** / **`disk-throttle-clear`** —
+  cap disk I/O (useful for timing-sensitive malware repro).
+
+### Snapshot command family
+
+- **`lab.py list-snapshots <vm>`** — structured JSON.
+- **`lab.py snapshot-tree <vm>`** — ASCII tree with current marker.
+- **`lab.py snapshot-delete <vm> <snap>`** — refuses to delete
+  `clean` (that would invalidate the whole linked-clone tree).
+- **`lab.py snapshot-rename <vm> <old> <new> [--description TEXT]`**.
+
+### Cloning and case handoff
+
+- **`lab.py clone-full <source> <dest> [--snapshot SNAP]`** — full
+  clone (independent disks; source can be deleted after).
+- **`lab.py export <vm> --out case.ova`** — OVA export (VirtualBox
+  manifest included by default; excludes attached DVDs so the sample
+  ISO isn't baked in).
+- **`lab.py verify-ova <path>`** — verify a `.ova` against its
+  SHA-256 manifest (pure Python; does not need VBoxManage).
+- **`lab.py import <path> [--name NEW]`** — OVA import (warns if the
+  imported name isn't `vm_prefix`-safe).
+- **`lab.py repro <vm> --out case.zip`** — build a case-handoff zip
+  with manifest + reports + pcap + memdump + recording + OVA +
+  optionally the sample + a generated `REPRO.md` walking the
+  receiving analyst through reproducing the case.
+
+### Audit log
+
+- **`lab.py audit`** — tail recent entries (existing).
+- **`lab.py audit-search --action X --name Y --since T --until T`** —
+  filter by action, VM name, and/or UTC time range.
+- **`lab.py audit-export --out FILE --fmt jsonl|csv`** — export
+  (filtered) records for archival or handoff.
+
+### IOC extraction
+
+- **`lab.py pcap-summary <pcap>`** — flows, DNS, HTTP, TLS SNI.
+- **`lab.py ioc-extract <pcap> --out FILE --fmt misp|stix|suricata|flat`** —
+  turn a pcap into an IOC feed (MISP event JSON, STIX 2.1 bundle,
+  Suricata rules, or a flat host/domain list).
+
+### VM configuration
+
+- **`lab.py vm-priority <vm> <low|normal|high|...>`** — host scheduler
+  priority.
+- **`lab.py cpu-profile <vm> <profile>`** — `modifyvm --cpu-profile`
+  (e.g. `"Intel Core i7-6700K"`, `host`). For testing malware that
+  changes behavior based on CPUID.
+- **`lab.py attach-empty-dvd <vm>`** — clears a sample ISO without
+  removing the drive entirely (`--medium none` removes it and
+  Windows notices).
+- **`lab.py vm-extra set/get/unset/list <vm> [key] [value]`** —
+  custom metadata on a VM that survives snapshots (unlike
+  guestproperty).
+- **`lab.py vm-group set/clear/list`** — organize VMs into groups
+  (`/cases/inc-42`, `/analyst/jane`).
+- **`lab.py disk-compact <vm>`** — `modifymedium --compact` to
+  reclaim sparse-VDI space.
+
+### Comparative and workflow
+
+- **`lab.py compare-runs <run-a> <run-b>`** — diff two run
+  manifests.
+- **`lab.py profile save <name> --args "..."`** /
+  **`profile use <name>`** / **`list`** / **`show`** /
+  **`delete`** — named argument presets so you don't retype the same
+  40-character command.
+- **`lab.py host-info`** — one-shot dump of `VBoxManage list
+  hostinfo, hostonlyifs, bridgedifs, dhcpservers, natnets, intnets`
+  for network troubleshooting.
+
+### Webhook notifications
+
+- `--notify` on `run` already sent a plain POST; as of 1.6.0 the
+  sender auto-detects Slack (`hooks.slack.com/...`) and Discord
+  webhook URLs and JSON-formats the payload accordingly. Everything
+  else stays as text/plain.
