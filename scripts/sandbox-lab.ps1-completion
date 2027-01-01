@@ -24,7 +24,9 @@ $script:SandboxLabCommands = @(
     'cape-report', 'cape-list', 'cape-summary', 'mcp-server',
     'build-base', 'record-start', 'record-stop', 'export', 'metrics',
     'disk-peek', 'throttle', 'throttle-clear', 'guest-info', 'cpu-profile',
-    'list-snapshots', 'host-info', 'verify-ova', 'list-ostypes'
+    'list-snapshots', 'host-info', 'verify-ova', 'list-ostypes',
+    'firmware', 'chipset', 'boot-order', 'vm-priority', 'disk-throttle',
+    'disk-throttle-clear', 'snapshot-delete', 'snapshot-rename', 'vm-extra'
 )
 
 $script:SandboxLabGlobalFlags = @(

@@ -1,5 +1,69 @@
 # Changelog
 
+## 1.7.0 — 2027-01-01
+
+Fills in **VM configuration depth** — things that control what a
+virtual machine IS rather than what it does. These are all first-class
+VirtualBox features that many other hypervisors (VMware, Hyper-V,
+libvirt) expose prominently but that sandbox-lab hadn't wrapped.
+
+**Firmware and chipset (critical for modern Windows guests):**
+
+- `lab.py firmware <vm> <bios|efi|efi32|efi64>` — set VM firmware via
+  `modifyvm --firmware`. **Required for Windows 11 guests**: Windows
+  11's hardware-requirement check refuses to install without UEFI.
+- `lab.py chipset <vm> <piix3|ich9>` — set virtual motherboard chipset
+  via `modifyvm --chipset`. `ich9` is needed for modern OS that expect
+  MSI interrupts and PCIe.
+
+Both refuse to act on a running VM (boot-time settings).
+
+**Boot control:**
+
+- `lab.py boot-order <vm> <dev1> [dev2] [dev3] [dev4]` — set boot
+  device priority via `modifyvm --boot1..4`. Devices: `none`,
+  `floppy`, `dvd`, `disk`, `net`. Useful for PXE-boot analysis, for
+  forcing DVD boot to reinstall an OS on a base VM, or for testing
+  UEFI network-boot recovery. Unused slots auto-padded with `none`.
+
+**Resource controls:**
+
+- `lab.py vm-priority <vm> <default|flat|low|normal|high>` — set the
+  host-side scheduling priority of the VM process via `modifyvm
+  --vmproc-priority`. Use `low` for background analysis VMs so they
+  don't steal CPU from the host, `high` for benchmarks that need
+  consistent timing.
+- `lab.py disk-throttle <vm> --mbps <N>` / `disk-throttle-clear
+  <vm>` — cap disk I/O via `bandwidthctl --type disk`. Complements
+  the existing `throttle`/`throttle-clear` for network. Useful for
+  repro of timing-sensitive malware behaviour and for testing how
+  samples behave when disk writes slow down (which some ransomware
+  families use to detect sandbox/recovery-tool environments).
+
+**Snapshot command family gaps filled:**
+
+- `lab.py snapshot-delete <vm> <snap>` — delete a snapshot via
+  `snapshot delete`. Refuses the exact name `clean` as a guard
+  against nuking the base snapshot a linked-clone tree depends on
+  (destroying that would invalidate every linked clone).
+- `lab.py snapshot-rename <vm> <old> <new> [--description TEXT]` —
+  rename a snapshot via `snapshot edit --name`.
+
+**Custom VM metadata:**
+
+- `lab.py vm-extra set/get/unset/list <vm> [key] [value]` — custom
+  key/value metadata on a VM via `setextradata`/`getextradata`.
+  Useful for attaching analysis metadata (case ID, analyst, source
+  URL) that survives snapshots, unlike guestproperty which only lives
+  for the running session. `sandbox-lab/...` namespace convention
+  avoids clashing with VirtualBox's own extradata keys.
+
+**Tests:** +37 new (26 functional + 11 argparse wiring). Total
+**880 tests passing** (up from 843).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+68 → 77. Version 1.6.0 → 1.7.0.
+
 ## 1.6.0 — 2027-01-01
 
 Cross-platform static triage, webhook formatting for the two major
