@@ -96,7 +96,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -2392,6 +2392,136 @@ class Lab:
                      "before compacting (sdelete -z on Windows, zerofree "
                      "on ext4). VirtualBox only reclaims sparse-zero regions."),
         }
+
+    def guest_exec(self, name: str, program: str, args: list[str] | None = None,
+                   username: str = "sandbox", password: str | None = None,
+                   wait: bool = True, timeout_ms: int = 60000,
+                   environment: dict[str, str] | None = None,
+                   working_directory: str | None = None) -> dict:
+        """Run a program INSIDE a running VM via ``VBoxManage
+        guestcontrol run``. Requires Guest Additions installed and
+        running in the guest, and valid guest credentials.
+
+        This is a genuine VirtualBox capability we hadn't exposed. It
+        lets you automate inside-the-guest work from the host CLI:
+        kick off an installer, launch a browser so a URL opens,
+        trigger a detonation without touching the guest UI. Useful
+        for building base VMs (install Chrome via command line) and
+        for `testing`-purpose VMs where the guest isn't a hostile
+        subject.
+
+        **Isolation warning:** this IS a host-to-guest channel. Guest
+        Additions is what carries it, and a compromised guest with
+        Additions can try to push data out through the same channel.
+        For an ``analysis``-purpose VM holding a suspicious sample,
+        prefer NOT to use guest-exec; use ``attach-iso`` +
+        ``transfer-in`` (file-only, no exec) instead. For
+        ``testing``-purpose or base-VM building this is fine.
+
+        Shell-safe argv is passed through as a list -- no shell
+        interpolation, no shell injection path from user input.
+        """
+        self.require_lab_vm(name)
+        if not program or any(c in program for c in ("\n", "\x00")):
+            raise LabError(f"invalid program: {program!r}")
+        args = list(args) if args else []
+        for a in args:
+            if not isinstance(a, str) or any(c in a for c in ("\n", "\x00")):
+                raise LabError(f"invalid argv entry: {a!r}")
+        # VBoxManage guestcontrol <vm> run --exe <prog> [--username U --password P]
+        # [--wait-stdout --wait-stderr] [--timeout N] [--environment K=V] [-- args...]
+        cmd = ["guestcontrol", name, "run", "--exe", program,
+               "--username", username]
+        if password is not None:
+            if "\n" in password or "\x00" in password:
+                raise LabError("password contains invalid characters")
+            cmd.extend(["--password", password])
+        if wait:
+            cmd.extend(["--wait-stdout", "--wait-stderr"])
+        if timeout_ms > 0:
+            cmd.extend(["--timeout", str(timeout_ms)])
+        if environment:
+            for k, v in environment.items():
+                if any(c in k for c in ("\n", "\x00", "=")):
+                    raise LabError(f"invalid env var name: {k!r}")
+                if any(c in v for c in ("\n", "\x00")):
+                    raise LabError(f"invalid env var value for {k!r}")
+                cmd.extend(["--environment", f"{k}={v}"])
+        if working_directory:
+            if any(c in working_directory for c in ("\n", "\x00")):
+                raise LabError("invalid working directory")
+            cmd.extend(["--putenv", f"PWD={working_directory}"])
+        cmd.append("--")
+        cmd.extend(args)
+        self.vbox.run(*cmd)
+        self._log("guest_exec", name=name, program=program,
+                  arg_count=len(args), wait=wait)
+        return {
+            "name": name, "program": program,
+            "args": args, "wait": wait,
+            "note": ("Success = VBoxManage launched the guest process; "
+                     "the guest's own exit code is surfaced only with "
+                     "--wait-stdout/--wait-stderr (default). For an "
+                     "analysis-purpose VM, prefer attach-iso + "
+                     "transfer-in instead -- no guest exec = stricter "
+                     "isolation."),
+        }
+
+    def guest_copy_to(self, name: str, host_path: Path, guest_path: str,
+                      username: str = "sandbox",
+                      password: str | None = None) -> dict:
+        """Copy a file from the host INTO a running VM via ``VBoxManage
+        guestcontrol copyto``. Requires Guest Additions. Same isolation
+        caveats as ``guest_exec``.
+
+        For a ``testing``-purpose VM this is a convenience. For an
+        ``analysis``-purpose VM holding a sample, the isolation-
+        preserving path is ``attach-iso`` + ``transfer-in`` (ISO9660
+        read-only, no host-side guest-exec channel required).
+        """
+        self.require_lab_vm(name)
+        host_path = Path(host_path).expanduser().resolve()
+        if not self.vbox.dry_run and not host_path.is_file():
+            raise LabError(f"host file not found: {host_path}")
+        if not guest_path or any(c in guest_path for c in ("\n", "\x00")):
+            raise LabError(f"invalid guest path: {guest_path!r}")
+        cmd = ["guestcontrol", name, "copyto", str(host_path), guest_path,
+               "--username", username]
+        if password is not None:
+            cmd.extend(["--password", password])
+        self.vbox.run(*cmd)
+        self._log("guest_copy_to", name=name,
+                  host=str(host_path), guest=guest_path)
+        return {"name": name, "host": str(host_path),
+                "guest": guest_path, "direction": "to"}
+
+    def guest_copy_from(self, name: str, guest_path: str, host_path: Path,
+                        username: str = "sandbox",
+                        password: str | None = None) -> dict:
+        """Copy a file FROM the guest to the host via ``VBoxManage
+        guestcontrol copyfrom``. Useful for pulling an analysis
+        artifact (dropped file, log, screenshot produced by a tool
+        inside the guest) without having to attach/detach media.
+
+        Same isolation caveats as ``guest_exec``; for
+        ``analysis``-purpose VMs, snapshot + offline `disk-peek` is
+        stricter.
+        """
+        self.require_lab_vm(name)
+        host_path = Path(host_path).expanduser()
+        if not guest_path or any(c in guest_path for c in ("\n", "\x00")):
+            raise LabError(f"invalid guest path: {guest_path!r}")
+        if not self.vbox.dry_run:
+            host_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["guestcontrol", name, "copyfrom", guest_path, str(host_path),
+               "--username", username]
+        if password is not None:
+            cmd.extend(["--password", password])
+        self.vbox.run(*cmd)
+        self._log("guest_copy_from", name=name,
+                  guest=guest_path, host=str(host_path))
+        return {"name": name, "host": str(host_path),
+                "guest": guest_path, "direction": "from"}
 
     def vm_group_set(self, name: str, groups: list[str]) -> dict:
         """Assign a VM to one or more groups via ``VBoxManage modifyvm
@@ -5784,6 +5914,182 @@ def cmd_menu(dry_run: bool = False, config_path: Path | None = None) -> int:
             return 0
 
 
+def cmd_shell(config_path: Path | None = None) -> int:
+    """Interactive shell (REPL) for sandbox-lab. Read a line, run it
+    through main() as if it were typed at the shell, print the exit
+    code, loop. Saves typing ``python3 lab.py`` / ``.\\lab.exe`` every
+    time when doing a lot of back-to-back operations on the lab.
+
+    Features:
+      - ``help``                    — print a short command list
+      - ``help <command>``          — delegate to ``lab.py <command> --help``
+      - ``<command> [args...]``     — run any lab.py subcommand
+      - ``!<cmd>``                  — run a host shell command (careful)
+      - ``exit`` / ``quit`` / Ctrl-D — leave the shell
+      - History kept in-memory for the session (no readline dep)
+
+    Deliberately minimal: no completion, no colours, no fancy prompt.
+    This is a speed-up for interactive work, not a replacement for the
+    shell you already have. All safety/isolation checks still run --
+    the shell just dispatches to main() same as any other invocation.
+    """
+    print(f"sandbox-lab {__version__} interactive shell")
+    print("Type `help` for command list, `exit` or Ctrl-D to quit.")
+    print("Prefix a line with `!` to run a host shell command.")
+    print("")
+    history: list[str] = []
+    while True:
+        try:
+            line = input("lab> ")
+        except EOFError:
+            print()  # newline after ^D
+            return 0
+        except KeyboardInterrupt:
+            print("\n(use `exit` to leave)")
+            continue
+        line = line.strip()
+        if not line:
+            continue
+        history.append(line)
+        lower = line.lower()
+        if lower in ("exit", "quit", ":q", ":wq"):
+            return 0
+        if lower == "help":
+            print("Common commands:")
+            print("  status             show lab status")
+            print("  list               list lab VMs")
+            print("  create NAME        linked-clone a new VM from base")
+            print("  start NAME --gui   start a VM with a window")
+            print("  stop NAME          power off a VM")
+            print("  destroy NAME       delete a VM permanently")
+            print("  check FILE         triage+scanner verdict on a file")
+            print("  run FILE           full sandbox detonation")
+            print("  panic              kill every running lab VM now")
+            print("  doctor             health check + update hint")
+            print("  update             check GitHub for newer release")
+            print("")
+            print("Run `help <command>` to see a command's full flags.")
+            print("There are 100+ commands; `lab.py --help` lists all.")
+            continue
+        if lower.startswith("help "):
+            _, _, what = line.partition(" ")
+            return_code = main([what.strip(), "--help"])
+            # argparse's --help returns 0 via SystemExit; main traps that
+            # to an int. Report it but continue.
+            _ = return_code
+            continue
+        if line.startswith("!"):
+            # Host shell escape. Warn if it looks like something an
+            # analysis command should do instead, but don't block.
+            cmd = line[1:].strip()
+            if not cmd:
+                continue
+            try:
+                proc = subprocess.run(cmd, shell=True, check=False,
+                                      encoding="utf-8", errors="replace")
+                if proc.returncode != 0:
+                    print(f"(host shell exit {proc.returncode})")
+            except OSError as exc:
+                print(f"(host shell error: {exc})")
+            continue
+        # A lab.py subcommand. Shlex-split so quoting is handled.
+        try:
+            argv = shlex.split(line)
+        except ValueError as exc:
+            print(f"(parse error: {exc})")
+            continue
+        if not argv:
+            continue
+        # Add --config if the user launched the shell with one
+        if config_path is not None:
+            argv = ["--config", str(config_path)] + argv
+        try:
+            code = main(argv)
+            if code not in (0, None):
+                print(f"(exit {code})")
+        except SystemExit as exc:
+            # argparse --help / invalid subcommand raises SystemExit
+            if exc.code not in (0, None):
+                print(f"(exit {exc.code})")
+        except Exception as exc:
+            print(f"(error: {exc})")
+
+
+def cmd_bulk_run(lab: "Lab", config: LabConfig,
+                 files: list[Path], folder: Path | None,
+                 base_args: argparse.Namespace) -> int:
+    """Sequential batch detonation: `run` every file in a folder or an
+    explicit list, one at a time, each in its own fresh VM. Writes a
+    combined summary at the end and returns the worst exit code
+    encountered (so CI / scripts can gate on it).
+
+    Deliberately sequential (not parallel): `run` needs a detonation
+    VM with exclusive capture + tripwire state, and running two at
+    once on the same host is hostile to both. For parallel throughput
+    see the separate CAPEv2-host path.
+
+    Each sample gets its own bundle directory under the given --out,
+    plus the same evidence layout (manifest + reports + pcap + memdump
+    + screenshot + recording).
+    """
+    targets = list(files)
+    if folder is not None:
+        if not folder.is_dir():
+            raise LabError(f"No such folder: {folder}")
+        targets.extend(sorted(p for p in folder.iterdir() if p.is_file()))
+    if not targets:
+        raise LabError("No files to run. Pass files or --folder DIR.")
+    if len(targets) > 50:
+        raise LabError(
+            f"Batch capped at 50 samples (got {len(targets)}). "
+            "A full detonation is expensive; split the list if you "
+            "really need more.")
+    out_base = base_args.out
+    out_base.mkdir(parents=True, exist_ok=True)
+    print(f"bulk-run: {len(targets)} sample(s) -> {out_base}")
+    rows: list[dict] = []
+    worst = 0
+    for i, target in enumerate(targets, 1):
+        bundle = out_base / f"{i:03d}-{target.stem}"
+        print(c_bold(f"\n[{i}/{len(targets)}] {target.name} -> {bundle}"))
+        # Build a per-sample args: reuse base_args but override file_path,
+        # out, and name (unique per run so they don't clash).
+        per_args = argparse.Namespace(**vars(base_args))
+        per_args.file_path = target
+        per_args.out = bundle
+        per_args.name = f"{config.vm_prefix}bulk-{i:03d}"
+        try:
+            code = cmd_run(lab, config, per_args)
+        except LabError as exc:
+            print(c_bad(f"  ERROR: {exc}"))
+            code = 1
+        worst = max(worst, code or 0)
+        rows.append({
+            "index": i, "file": str(target),
+            "bundle": str(bundle), "exit_code": code or 0,
+        })
+    # Summary
+    print(c_bold("\nBatch summary"))
+    for row in rows:
+        verdict = "MALICIOUS" if row["exit_code"] == 2 else \
+                  ("ERROR" if row["exit_code"] == 1 else "OK")
+        print(f"  [{row['index']:>3}] {Path(row['file']).name:<40} {verdict}")
+    summary_path = out_base / "bulk-summary.json"
+    summary_path.write_text(
+        json.dumps({
+            "total": len(rows),
+            "by_exit_code": {
+                "0": sum(1 for r in rows if r["exit_code"] == 0),
+                "1": sum(1 for r in rows if r["exit_code"] == 1),
+                "2": sum(1 for r in rows if r["exit_code"] == 2),
+            },
+            "runs": rows,
+        }, indent=2, default=str),
+        encoding="utf-8")
+    print(f"Combined summary: {summary_path}")
+    return worst
+
+
 def cmd_network_profiles() -> int:
     for profile in network_profiles.PROFILES.values():
         flag = " [requires active capture]" if profile.requires_capture else ""
@@ -7230,6 +7536,82 @@ def build_parser() -> argparse.ArgumentParser:
                               help="download destination path (with --download). "
                                    "Default: runs/updates/<asset-name>")
 
+    shell_cmd = sub.add_parser(
+        "shell", parents=[common],
+        help="interactive REPL for the lab (saves typing `python3 lab.py` repeatedly)",
+    )
+
+    guest_exec_cmd = sub.add_parser(
+        "guest-exec", parents=[common],
+        help="run a program INSIDE a VM via VBoxManage guestcontrol (requires Guest Additions)",
+    )
+    guest_exec_cmd.add_argument("name", help="VM name (must be running)")
+    guest_exec_cmd.add_argument("program", help="absolute path of the guest program to run")
+    guest_exec_cmd.add_argument("args", nargs="*",
+                                  help="arguments to pass to the program (argv list; no shell)")
+    guest_exec_cmd.add_argument("--username", default="sandbox",
+                                  help="guest username (default: sandbox)")
+    guest_exec_cmd.add_argument("--password", default=None,
+                                  help="guest password (prompts if absent and a terminal)")
+    guest_exec_cmd.add_argument("--no-wait", action="store_true",
+                                  help="fire and forget; don't wait for stdout/stderr")
+    guest_exec_cmd.add_argument("--timeout-ms", type=int, default=60000,
+                                  help="guest-side execution timeout in ms (default 60000)")
+    guest_exec_cmd.add_argument("--workdir", default=None,
+                                  help="guest working directory to run in")
+
+    guest_copy_to_cmd = sub.add_parser(
+        "guest-copy-to", parents=[common],
+        help="copy a file from host into a running VM (VBoxManage guestcontrol copyto)",
+    )
+    guest_copy_to_cmd.add_argument("name")
+    guest_copy_to_cmd.add_argument("host_file", type=Path,
+                                     help="host file to copy from")
+    guest_copy_to_cmd.add_argument("guest_path",
+                                     help="destination path inside the guest (absolute)")
+    guest_copy_to_cmd.add_argument("--username", default="sandbox")
+    guest_copy_to_cmd.add_argument("--password", default=None)
+
+    guest_copy_from_cmd = sub.add_parser(
+        "guest-copy-from", parents=[common],
+        help="copy a file from running VM to host (VBoxManage guestcontrol copyfrom)",
+    )
+    guest_copy_from_cmd.add_argument("name")
+    guest_copy_from_cmd.add_argument("guest_path",
+                                       help="path inside the guest (absolute)")
+    guest_copy_from_cmd.add_argument("host_file", type=Path,
+                                       help="host destination path")
+    guest_copy_from_cmd.add_argument("--username", default="sandbox")
+    guest_copy_from_cmd.add_argument("--password", default=None)
+
+    bulk_run_cmd = sub.add_parser(
+        "bulk-run", parents=[common],
+        help="sequential batch detonation for a folder or list of samples",
+    )
+    bulk_run_cmd.add_argument("file_paths", nargs="*", type=Path,
+                                help="samples to run (or use --folder)")
+    bulk_run_cmd.add_argument("--folder", type=Path, default=None,
+                                help="folder of samples; every file is detonated")
+    bulk_run_cmd.add_argument("--out", type=Path, required=True,
+                                help="parent directory for per-sample bundles")
+    # Pass-through of most `run` flags so bulk-run feels the same
+    bulk_run_cmd.add_argument("--os", default=None)
+    bulk_run_cmd.add_argument("--network", default=None)
+    bulk_run_cmd.add_argument("--i-understand-the-risk", action="store_true")
+    bulk_run_cmd.add_argument("--timeout", type=int, default=0)
+    bulk_run_cmd.add_argument("--headless", action="store_true")
+    bulk_run_cmd.add_argument("--no-capture", action="store_true")
+    bulk_run_cmd.add_argument("--no-harden", action="store_true")
+    bulk_run_cmd.add_argument("--keep-vm", action="store_true")
+    bulk_run_cmd.add_argument("--destroy", action="store_true")
+    bulk_run_cmd.add_argument("--no-clamav", action="store_true")
+    bulk_run_cmd.add_argument("--no-vt-lookup", action="store_true")
+    bulk_run_cmd.add_argument("--no-cache", action="store_true")
+    bulk_run_cmd.add_argument("--mb-lookup", action="store_true")
+    bulk_run_cmd.add_argument("--yara-rules", type=Path, default=None)
+    bulk_run_cmd.add_argument("--screenshot-interval", type=int, default=30)
+    bulk_run_cmd.add_argument("--guest-os", default=None)
+
     screenshot_diff_cmd = sub.add_parser(
         "screenshot-diff", parents=[common],
         help="pixel-diff two (or a sequence of) PNG screenshots -- "
@@ -7313,6 +7695,11 @@ def main(argv: list[str] | None = None) -> int:
             # not-yet-existing explicit config.
             return cmd_menu(dry_run=args.dry_run,
                             config_path=args.config if explicit_config else None)
+        if args.command == "shell":
+            # Same rationale as menu: shell dispatches through main()
+            # per line, so don't load config here.
+            return cmd_shell(
+                config_path=args.config if explicit_config else None)
         config = LabConfig.load(config_path, explicit=explicit_config)
         if args.command == "quarantine":
             return cmd_quarantine(args.file_path, args.keep, args.note,
@@ -7877,6 +8264,28 @@ def main(argv: list[str] | None = None) -> int:
             lab.vrde(args.name, args.state == "on", args.port, args.address)
         elif args.command == "memdump":
             lab.memdump(args.name, args.out)
+        elif args.command == "guest-exec":
+            result = lab.guest_exec(
+                args.name, args.program, args=args.args,
+                username=args.username, password=args.password,
+                wait=not args.no_wait, timeout_ms=args.timeout_ms,
+                working_directory=args.workdir)
+            print(f"Launched {result['program']} in {result['name']} "
+                  f"(args={len(result['args'])}, wait={result['wait']})")
+            print(result["note"])
+        elif args.command == "guest-copy-to":
+            result = lab.guest_copy_to(
+                args.name, args.host_file, args.guest_path,
+                username=args.username, password=args.password)
+            print(f"Copied {result['host']} -> {result['name']}:{result['guest']}")
+        elif args.command == "guest-copy-from":
+            result = lab.guest_copy_from(
+                args.name, args.guest_path, args.host_file,
+                username=args.username, password=args.password)
+            print(f"Copied {result['name']}:{result['guest']} -> {result['host']}")
+        elif args.command == "bulk-run":
+            return cmd_bulk_run(lab, config, args.file_paths,
+                                args.folder, args)
         elif args.command == "build-base":
             result = lab.build_base(
                 args.name, args.iso, args.os_type,

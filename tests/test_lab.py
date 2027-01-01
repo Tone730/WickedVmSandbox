@@ -2577,6 +2577,108 @@ class ImportOvaTests(unittest.TestCase):
                 lab.import_ova(ova, name="bad;name")
 
 
+class GuestExecTests(unittest.TestCase):
+    """VBoxManage guestcontrol wrapper. Lets users automate inside-the-
+    guest work from the host CLI (installers, launching a browser to
+    open a URL, etc)."""
+
+    def _lab(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_exec_passes_program_and_argv(self):
+        lab, calls = self._lab()
+        lab.guest_exec("SL-demo", "C:\\Windows\\notepad.exe",
+                       args=["C:\\temp\\log.txt"])
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertIn("run", gc)
+        self.assertIn("--exe", gc)
+        self.assertIn("C:\\Windows\\notepad.exe", gc)
+        # argv must be separated by the `--` sentinel
+        self.assertIn("--", gc)
+        self.assertIn("C:\\temp\\log.txt", gc)
+
+    def test_exec_passes_credentials(self):
+        lab, calls = self._lab()
+        lab.guest_exec("SL-demo", "/usr/bin/curl",
+                       username="analyst", password="s3cret")
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertIn("--username", gc)
+        self.assertIn("analyst", gc)
+        self.assertIn("--password", gc)
+        self.assertIn("s3cret", gc)
+
+    def test_exec_no_wait_omits_wait_flags(self):
+        lab, calls = self._lab()
+        lab.guest_exec("SL-demo", "/bin/true", wait=False)
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertNotIn("--wait-stdout", gc)
+        self.assertNotIn("--wait-stderr", gc)
+
+    def test_exec_environment_forwarded(self):
+        lab, calls = self._lab()
+        lab.guest_exec("SL-demo", "/bin/env",
+                       environment={"X": "1", "Y": "two"})
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertIn("--environment", gc)
+        self.assertIn("X=1", gc)
+        self.assertIn("Y=two", gc)
+
+    def test_exec_rejects_shell_chars_in_program(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.guest_exec("SL-demo", "bad\nprogram")
+
+    def test_exec_rejects_shell_chars_in_argv(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.guest_exec("SL-demo", "/bin/true", args=["good", "bad\x00arg"])
+
+    def test_exec_rejects_env_name_with_equals(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.guest_exec("SL-demo", "/bin/env",
+                           environment={"BAD=NAME": "x"})
+
+    def test_exec_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.guest_exec("PersonalVM", "/bin/true")
+
+    def test_copy_to_issues_copyto(self):
+        import tempfile
+        lab, calls = self._lab()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x.bin"
+            src.write_bytes(b"hello")
+            lab.guest_copy_to("SL-demo", src, "C:\\Users\\sandbox\\x.bin")
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertIn("copyto", gc)
+        self.assertIn("C:\\Users\\sandbox\\x.bin", gc)
+
+    def test_copy_from_issues_copyfrom(self):
+        import tempfile
+        lab, calls = self._lab()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out.bin"
+            lab.guest_copy_from("SL-demo", "C:\\Temp\\report.txt", dest)
+        gc = next(c for c in calls if c[0] == "guestcontrol")
+        self.assertIn("copyfrom", gc)
+        self.assertIn("C:\\Temp\\report.txt", gc)
+
+    def test_copy_to_rejects_missing_host_file(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.guest_copy_to("SL-demo", Path("/nope/missing.bin"),
+                              "C:\\x.bin")
+
+
 class Win11PresetTests(unittest.TestCase):
     """One-shot Windows 11 platform stack: firmware + chipset + TPM +
     Secure Boot all in one call."""
@@ -3388,6 +3490,41 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         ])
         self.assertEqual(args.command, "screenshot-diff")
         self.assertEqual(len(args.paths), 3)
+
+    def test_shell_parses(self):
+        args = self.parser.parse_args(["shell"])
+        self.assertEqual(args.command, "shell")
+
+    def test_guest_exec_parses(self):
+        args = self.parser.parse_args([
+            "guest-exec", "SL-demo", "C:\\Windows\\notepad.exe",
+            "--username", "analyst", "--timeout-ms", "30000",
+        ])
+        self.assertEqual(args.command, "guest-exec")
+        self.assertEqual(args.program, "C:\\Windows\\notepad.exe")
+        self.assertEqual(args.username, "analyst")
+        self.assertEqual(args.timeout_ms, 30000)
+
+    def test_guest_copy_to_parses(self):
+        args = self.parser.parse_args([
+            "guest-copy-to", "SL-demo", "/tmp/x.bin", "C:\\x.bin",
+        ])
+        self.assertEqual(args.command, "guest-copy-to")
+        self.assertEqual(args.guest_path, "C:\\x.bin")
+
+    def test_guest_copy_from_parses(self):
+        args = self.parser.parse_args([
+            "guest-copy-from", "SL-demo", "C:\\Temp\\r.txt", "/tmp/r.txt",
+        ])
+        self.assertEqual(args.command, "guest-copy-from")
+
+    def test_bulk_run_parses(self):
+        args = self.parser.parse_args([
+            "bulk-run", "--folder", "/tmp/samples",
+            "--out", "/tmp/bundles", "--headless",
+        ])
+        self.assertEqual(args.command, "bulk-run")
+        self.assertEqual(args.folder, Path("/tmp/samples"))
 
 
 if __name__ == "__main__":
