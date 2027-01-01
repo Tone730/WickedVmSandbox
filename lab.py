@@ -41,6 +41,8 @@ import malware_bazaar
 import network_profiles
 import notify
 import profiles as _profiles
+import re_tools as _re_tools
+import share_upload as _share
 import updater as _updater
 import pcap_summary
 import protection
@@ -96,7 +98,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.17.0"
+__version__ = "1.18.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -7851,6 +7853,76 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="create missing directories that are safe to create "
                                       "(runs/, reports/, evidence/, staging/, ...)")
 
+    strings_cmd = sub.add_parser(
+        "strings", parents=[common],
+        help="extract printable strings from a file (pure-Python, like the Unix tool)",
+    )
+    strings_cmd.add_argument("file", type=Path)
+    strings_cmd.add_argument("--min-length", type=int, default=5,
+                               help="minimum string length to report (default 5)")
+    strings_cmd.add_argument("--encoding", choices=["ascii", "utf-16le", "both"],
+                               default="both",
+                               help="which encoding(s) to scan (default: both)")
+    strings_cmd.add_argument("--max", type=int, default=10000,
+                               help="max strings to return (default 10000)")
+    strings_cmd.add_argument("--json", action="store_true")
+
+    hexdump_cmd = sub.add_parser(
+        "hexdump", parents=[common],
+        help="hex+ASCII dump of a byte range in a file",
+    )
+    hexdump_cmd.add_argument("file", type=Path)
+    hexdump_cmd.add_argument("--offset", type=lambda s: int(s, 0), default=0,
+                               help="byte offset (decimal or 0x hex; default 0)")
+    hexdump_cmd.add_argument("--length", type=lambda s: int(s, 0), default=256,
+                               help="byte count (decimal or 0x hex; default 256, max 16 MiB)")
+    hexdump_cmd.add_argument("--width", type=int, choices=[8, 16, 32], default=16)
+
+    entropy_cmd = sub.add_parser(
+        "entropy-map", parents=[common],
+        help="per-block Shannon entropy of a file (finds packed/encrypted regions)",
+    )
+    entropy_cmd.add_argument("file", type=Path)
+    entropy_cmd.add_argument("--block-size", type=int, default=4096,
+                               help="block size in bytes (default 4096)")
+    entropy_cmd.add_argument("--max-blocks", type=int, default=4096)
+    entropy_cmd.add_argument("--json", action="store_true")
+
+    share_cmd = sub.add_parser(
+        "share", parents=[common],
+        help="upload a CLEAN file to gofile.io for sharing (reports, OVAs, screenshots). "
+             "Refuses files under evidence/ and executables by default.",
+    )
+    share_cmd.add_argument("file", type=Path)
+    share_cmd.add_argument("--yes-upload-to-third-party", action="store_true",
+                             dest="yes_upload",
+                             help="REQUIRED acknowledgment: this uploads to a public "
+                                  "third-party service (gofile.io). Explicit to prevent "
+                                  "accidental uploads.")
+    share_cmd.add_argument("--allow-executable", action="store_true",
+                             help="override the executable-refusal safety (you're "
+                                  "uploading a clean release build, not a sample)")
+    share_cmd.add_argument("--json", action="store_true")
+
+    guest_install_cmd = sub.add_parser(
+        "guest-install", parents=[common],
+        help="install a package inside a VM via guestcontrol (apt/winget/brew auto-detected)",
+    )
+    guest_install_cmd.add_argument("name", help="VM name (must be running)")
+    guest_install_cmd.add_argument("package", help="package name to install (one only)")
+    guest_install_cmd.add_argument("--manager",
+                                     choices=["auto", "apt", "winget", "choco", "brew"],
+                                     default="auto",
+                                     help="package manager to use (default: auto-detect by guest OS)")
+    guest_install_cmd.add_argument("--username", default="sandbox")
+    guest_install_cmd.add_argument("--password", default=None)
+    guest_install_cmd.add_argument("--guest-os",
+                                     choices=["win", "linux", "macos"],
+                                     default=None,
+                                     help="override OS auto-detection (from guest-info)")
+    guest_install_cmd.add_argument("--timeout-ms", type=int, default=600000,
+                                     help="install timeout in ms (default 600000 = 10min)")
+
     guest_exec_cmd = sub.add_parser(
         "guest-exec", parents=[common],
         help="run a program INSIDE a VM via VBoxManage guestcontrol (requires Guest Additions)",
@@ -8015,6 +8087,94 @@ def main(argv: list[str] | None = None) -> int:
             # for VBoxManage, we don't require it's already resolved).
             config = LabConfig.load(config_path, explicit=explicit_config)
             return cmd_preflight(config, fix=args.fix)
+        if args.command == "strings":
+            # Pure Python; no VBoxManage needed
+            result = _re_tools.extract_strings(
+                args.file, min_length=args.min_length,
+                encoding=args.encoding, max_results=args.max)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if not result.get("ok"):
+                    print(f"ERROR: {result.get('error')}", file=sys.stderr)
+                    return 1
+                for s in result["strings"]:
+                    print(s)
+                print(f"\n({result['count']} string(s), "
+                      f"{'truncated' if result['truncated'] else 'complete'})",
+                      file=sys.stderr)
+            return 0
+        if args.command == "hexdump":
+            result = _re_tools.hexdump(
+                args.file, offset=args.offset, length=args.length,
+                width=args.width)
+            if not result.get("ok"):
+                print(f"ERROR: {result.get('error')}", file=sys.stderr)
+                return 1
+            for line in result["lines"]:
+                print(line)
+            return 0
+        if args.command == "entropy-map":
+            result = _re_tools.entropy_map(
+                args.file, block_size=args.block_size,
+                max_blocks=args.max_blocks)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if not result.get("ok"):
+                    print(f"ERROR: {result.get('error')}", file=sys.stderr)
+                    return 1
+                print(f"{result['file']}  ({result['file_size']} bytes, "
+                      f"{result['block_size']}-byte blocks)")
+                for block in result["blocks"]:
+                    bar_len = int(block["entropy"] * 4)  # 0-32 chars
+                    bar = "#" * bar_len
+                    print(f"  {block['offset']:>10}  "
+                          f"{block['entropy']:>6.3f}  "
+                          f"{block['rating']:<8}  {bar}")
+                if result["high_ranges"]:
+                    print(f"\nHigh-entropy regions (packed/encrypted?):")
+                    for r in result["high_ranges"]:
+                        print(f"  offset={r['start']:>10}  length={r['bytes']}")
+            return 0
+        if args.command == "share":
+            config = LabConfig.load(config_path, explicit=explicit_config)
+            if args.dry_run or not args.yes_upload:
+                # Do a preflight only -- no network call
+                check = _share.preflight_check(
+                    args.file, ROOT,
+                    allow_executable=args.allow_executable,
+                    confirm_third_party=args.yes_upload)
+                if args.json:
+                    print(json.dumps(check, indent=2, default=str))
+                elif check["ok"]:
+                    print(f"DRY RUN: would upload {args.file} to gofile.io "
+                          f"({check['size_bytes']} bytes). Add "
+                          "--yes-upload-to-third-party to actually upload.")
+                else:
+                    print(f"REFUSED: {check['error']}", file=sys.stderr)
+                    return 1
+                return 0
+            result = _share.share_file(
+                args.file, ROOT,
+                confirm_third_party=args.yes_upload,
+                allow_executable=args.allow_executable)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if not result.get("ok"):
+                    print(f"ERROR: {result.get('error')}", file=sys.stderr)
+                    return 1
+                print(f"Uploaded to gofile.io:")
+                print(f"  file:          {result['file']}")
+                print(f"  size:          {result['size_bytes']} bytes")
+                print(f"  sha256:        {result['sha256']}")
+                print(f"  download page: {result['download_page']}")
+                if result.get("direct_link"):
+                    print(f"  direct link:   {result['direct_link']}")
+                print("\nShare the download page URL with the recipient.")
+                print("Verify the sha256 matches on their end to confirm integrity.")
+            return 0
         config = LabConfig.load(config_path, explicit=explicit_config)
         if args.command == "quarantine":
             return cmd_quarantine(args.file_path, args.keep, args.note,
@@ -8598,6 +8758,66 @@ def main(argv: list[str] | None = None) -> int:
                 args.name, args.guest_path, args.host_file,
                 username=args.username, password=args.password)
             print(f"Copied {result['name']}:{result['guest']} -> {result['host']}")
+        elif args.command == "guest-install":
+            # Convenience wrapper around guest-exec: run the guest's
+            # native package manager with the chosen package. Auto-detect
+            # the OS from guest-info unless --guest-os was given.
+            manager = args.manager
+            guest_os = args.guest_os
+            if manager == "auto":
+                # Try to detect from guest properties
+                if guest_os is None:
+                    try:
+                        gi = lab.guest_info(args.name)
+                        os_name = (gi.get("properties", {})
+                                    .get("/VirtualBox/GuestInfo/OS/Product", "")).lower()
+                        if "windows" in os_name:
+                            guest_os = "win"
+                        elif "linux" in os_name or "ubuntu" in os_name \
+                                or "debian" in os_name:
+                            guest_os = "linux"
+                        elif "mac" in os_name or "darwin" in os_name:
+                            guest_os = "macos"
+                    except LabError:
+                        pass
+                if guest_os == "win":
+                    manager = "winget"
+                elif guest_os == "linux":
+                    manager = "apt"
+                elif guest_os == "macos":
+                    manager = "brew"
+                else:
+                    raise LabError(
+                        "Could not auto-detect guest OS. Pass --manager "
+                        "(apt/winget/choco/brew) or --guest-os (win/linux/macos).")
+            # Build the install argv for that manager
+            # Package name safety: letters/digits/._+-/ only (covers
+            # apt, winget, brew, choco package-name conventions).
+            if not re.match(r"^[A-Za-z0-9._+/-]{1,128}$", args.package):
+                raise LabError(
+                    f"refusing package name with unexpected characters: "
+                    f"{args.package!r}. Use only [A-Za-z0-9._+/-], max 128 chars.")
+            if manager == "apt":
+                program = "/usr/bin/apt-get"
+                argv = ["install", "-y", args.package]
+            elif manager == "winget":
+                program = "C:\\Windows\\System32\\winget.exe"
+                argv = ["install", "--silent", "--accept-source-agreements",
+                        "--accept-package-agreements", args.package]
+            elif manager == "choco":
+                program = "C:\\ProgramData\\chocolatey\\bin\\choco.exe"
+                argv = ["install", args.package, "-y"]
+            else:  # brew
+                program = "/usr/local/bin/brew"
+                argv = ["install", args.package]
+            result = lab.guest_exec(
+                args.name, program, args=argv,
+                username=args.username, password=args.password,
+                wait=True, timeout_ms=args.timeout_ms)
+            print(f"Installed {args.package!r} in {result['name']} "
+                  f"via {manager}")
+            print("(Exit code is surfaced by the guest's package manager; "
+                  "check with `lab.py guest-info <vm>` for the updated state.)")
         elif args.command == "bulk-run":
             return cmd_bulk_run(lab, config, args.file_paths,
                                 args.folder, args)
