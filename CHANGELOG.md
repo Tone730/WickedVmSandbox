@@ -1,5 +1,61 @@
 # Changelog
 
+## 1.6.0 — 2027-01-01
+
+Cross-platform static triage, webhook formatting for the two major
+team-chat tools, and two companion commands for the VirtualBox
+wrappers that landed in 1.4.0 and 1.5.0.
+
+**Static triage goes beyond PE:**
+
+- `triage` now parses **ELF** samples (32/64-bit, both endian) via a
+  new dependency-free `parse_elf_overview`. Reads the ELF header,
+  section table with per-section entropy, and DT_NEEDED entries from
+  `.dynamic`/`.dynstr` so you get the imported-shared-library list
+  for Linux malware the same way PE samples already got imported
+  DLLs.
+- `triage` now parses **Mach-O** samples (thin 32/64-bit both endian,
+  and FAT universal binaries) via `parse_macho_overview`. Walks
+  `LC_SEGMENT`/`LC_SEGMENT_64` for segments-with-entropy, the three
+  LC_LOAD_DYLIB variants for the imported-dylib list, `LC_MAIN` for
+  entry point. For FAT binaries parses the first slice and notes the
+  total slice count.
+- `sniff_file_type`: adds the two little-endian Mach-O magics
+  (`ce fa ed fe`, `cf fa ed fe`) that were missing. Previously any LE
+  Mach-O fell through as `unknown` and didn't get parser dispatch.
+
+**Webhooks learn Slack and Discord:**
+
+- `notify.send()` auto-detects Slack (`hooks.slack.com`) and Discord
+  webhook URLs by hostname and formats the payload accordingly —
+  Slack wants `{"text": "*title*\nmessage"}` JSON, Discord wants
+  `{"content": "**title**\nmessage"}` JSON (truncated to 2000 chars).
+  Everything else stays text/plain. Previously these two just failed
+  silently.
+- New `target` kwarg (auto/plain/slack/discord) and explicit
+  `send_slack` / `send_discord` helpers for when the webhook URL is
+  behind an internal proxy that doesn't match the vendor host.
+
+**New companion commands:**
+
+- `lab.py verify-ova <path>` — verify an OVA produced by `export`
+  against its SHA-256 manifest. Pure Python (tarfile + hashlib);
+  doesn't need VBoxManage. Reports mismatches, missing files, and
+  extra files not listed in the manifest. Accepts both SHA256 and
+  legacy SHA1 manifest entries. Returns exit code 2 on failure for
+  scriptable use.
+- `lab.py list-ostypes` — enumerate every VirtualBox OS type string
+  accepted by `build-base --os-type`, parsed from
+  `VBoxManage list ostypes --machinereadable`. Saves a user from
+  having to grep for the right identifier.
+
+**Tests:** +32 new (20 ELF/Macho/webhooks from the earlier merge + 12
+verify-ova/list-ostypes this round). Total **843 tests passing** (up
+from 811).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+66 → 68. Version 1.5.0 → 1.6.0.
+
 ## 1.5.0 — 2027-01-01
 
 Six more `VBoxManage` capabilities wrapped, covering dead-disk

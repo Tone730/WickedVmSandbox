@@ -24,7 +24,7 @@ $script:SandboxLabCommands = @(
     'cape-report', 'cape-list', 'cape-summary', 'mcp-server',
     'build-base', 'record-start', 'record-stop', 'export', 'metrics',
     'disk-peek', 'throttle', 'throttle-clear', 'guest-info', 'cpu-profile',
-    'list-snapshots', 'host-info'
+    'list-snapshots', 'host-info', 'verify-ova', 'list-ostypes'
 )
 
 $script:SandboxLabGlobalFlags = @(

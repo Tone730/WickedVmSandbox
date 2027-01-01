@@ -1763,6 +1763,173 @@ class HostInfoTests(unittest.TestCase):
         self.assertIn("hostinfo", result["sections"])
 
 
+class VerifyOvaTests(unittest.TestCase):
+    """OVA verification using pure-Python tarfile + hashlib."""
+
+    def _build_ova(self, tmp, files, manifest_lines=None, manifest_name="case.mf"):
+        """Build a tiny tar-based OVA with a .mf manifest. files is
+        {name: bytes}; manifest_lines defaults to SHA256 lines for
+        everything."""
+        import hashlib as _hashlib
+        import tarfile as _tarfile
+        import io as _io
+        ova_path = Path(tmp) / "case.ova"
+        with _tarfile.open(str(ova_path), "w") as tf:
+            for name, data in files.items():
+                info = _tarfile.TarInfo(name=name)
+                info.size = len(data)
+                tf.addfile(info, _io.BytesIO(data))
+            if manifest_lines is None:
+                manifest_lines = [
+                    f"SHA256 ({n})= {_hashlib.sha256(d).hexdigest()}"
+                    for n, d in files.items()]
+            manifest_bytes = ("\n".join(manifest_lines) + "\n").encode()
+            info = _tarfile.TarInfo(name=manifest_name)
+            info.size = len(manifest_bytes)
+            tf.addfile(info, _io.BytesIO(manifest_bytes))
+        return ova_path
+
+    def _lab(self):
+        return Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+
+    def test_verifies_valid_ova(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = self._build_ova(tmp, {
+                "case.ovf": b"<Envelope/>",
+                "case-disk1.vmdk": b"fake disk bytes",
+            })
+            result = self._lab().verify_ova(ova)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(result["entries"]), 2)
+            self.assertEqual(result["mismatches"], [])
+            self.assertEqual(result["missing"], [])
+
+    def test_detects_mismatched_hash(self):
+        import hashlib as _hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            # Manifest claims wrong hash
+            ova = self._build_ova(tmp,
+                {"case.ovf": b"real bytes"},
+                manifest_lines=[
+                    f"SHA256 (case.ovf)= {'0' * 64}"])
+            result = self._lab().verify_ova(ova)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["mismatches"], ["case.ovf"])
+
+    def test_detects_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = self._build_ova(tmp,
+                {"case.ovf": b"present"},
+                manifest_lines=[
+                    "SHA256 (case.ovf)= "
+                    "fb6b3f5f5a4b6cc4c9eebbcee7eec6b36a03e8f6f1e4c66a4d22ff0e55fba3df",
+                    "SHA256 (missing-disk.vmdk)= "
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ])
+            result = self._lab().verify_ova(ova)
+            self.assertFalse(result["ok"])
+            self.assertIn("missing-disk.vmdk", result["missing"])
+
+    def test_detects_extra_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Add a second file but only manifest one
+            import hashlib as _hashlib
+            files = {
+                "case.ovf": b"ovf bytes",
+                "rogue.txt": b"not in manifest",
+            }
+            manifest = [
+                f"SHA256 (case.ovf)= {_hashlib.sha256(files['case.ovf']).hexdigest()}"
+            ]
+            ova = self._build_ova(tmp, files, manifest_lines=manifest)
+            result = self._lab().verify_ova(ova)
+            self.assertIn("rogue.txt", result["extra"])
+
+    def test_missing_ova_reported_not_raised(self):
+        result = self._lab().verify_ova(Path("/nope/does-not-exist.ova"))
+        self.assertFalse(result["ok"])
+        self.assertIn("not found", result["note"])
+
+    def test_no_manifest_in_ova_reported(self):
+        import tarfile as _tarfile
+        import io as _io
+        with tempfile.TemporaryDirectory() as tmp:
+            ova_path = Path(tmp) / "bare.ova"
+            with _tarfile.open(str(ova_path), "w") as tf:
+                info = _tarfile.TarInfo(name="just.ovf")
+                info.size = 4
+                tf.addfile(info, _io.BytesIO(b"ovf!"))
+            result = self._lab().verify_ova(ova_path)
+            self.assertFalse(result["ok"])
+            self.assertIn("no .mf manifest", result["note"])
+
+    def test_not_a_tar_file_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.ova"
+            bad.write_bytes(b"this is not a tar archive at all")
+            result = self._lab().verify_ova(bad)
+            self.assertFalse(result["ok"])
+            self.assertIn("not a valid tar archive", result["note"])
+
+    def test_accepts_sha1_manifest_entries(self):
+        import hashlib as _hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = self._build_ova(tmp,
+                {"legacy.ovf": b"older export"},
+                manifest_lines=[
+                    f"SHA1 (legacy.ovf)= "
+                    f"{_hashlib.sha1(b'older export').hexdigest()}"])
+            result = self._lab().verify_ova(ova)
+            self.assertTrue(result["ok"])
+
+
+class ListOstypesTests(unittest.TestCase):
+    """VBoxManage list ostypes --machinereadable parser."""
+
+    def _lab(self, output):
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                return output
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage"))
+
+    def test_parses_multiple_ostypes(self):
+        output = (
+            'ID="Windows11_64"\n'
+            'Description="Windows 11 (64-bit)"\n'
+            'Family_ID="Windows"\n'
+            'Family_Description="Microsoft Windows"\n'
+            '64 bit="true"\n'
+            '\n'
+            'ID="Ubuntu_64"\n'
+            'Description="Ubuntu (64-bit)"\n'
+            'Family_ID="Linux"\n'
+            '64 bit="true"\n'
+            '\n'
+            'ID="DOS"\n'
+            'Description="DOS"\n'
+            'Family_ID="Other"\n'
+            '64 bit="false"\n'
+        )
+        lab = self._lab(output)
+        result = lab.list_ostypes()
+        ids = [e["id"] for e in result["ostypes"]]
+        self.assertIn("Windows11_64", ids)
+        self.assertIn("Ubuntu_64", ids)
+        self.assertIn("DOS", ids)
+        win11 = next(e for e in result["ostypes"] if e["id"] == "Windows11_64")
+        self.assertEqual(win11["description"], "Windows 11 (64-bit)")
+        self.assertEqual(win11["family_id"], "Windows")
+        self.assertTrue(win11["64bit"])
+        dos = next(e for e in result["ostypes"] if e["id"] == "DOS")
+        self.assertFalse(dos["64bit"])
+
+    def test_empty_output_yields_empty_list(self):
+        lab = self._lab("")
+        result = lab.list_ostypes()
+        self.assertEqual(result["ostypes"], [])
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -1867,6 +2034,17 @@ class NewSubcommandArgparseTests(unittest.TestCase):
     def test_host_info_parses(self):
         args = self.parser.parse_args(["host-info"])
         self.assertEqual(args.command, "host-info")
+
+    def test_verify_ova_parses(self):
+        args = self.parser.parse_args([
+            "verify-ova", "/tmp/case.ova", "--json",
+        ])
+        self.assertEqual(args.command, "verify-ova")
+        self.assertTrue(args.json)
+
+    def test_list_ostypes_parses(self):
+        args = self.parser.parse_args(["list-ostypes"])
+        self.assertEqual(args.command, "list-ostypes")
 
 
 if __name__ == "__main__":

@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -1929,6 +1929,157 @@ class Lab:
             "note": "Verify the .mf manifest with `sha256sum -c` before shipping."
             if manifest else "No manifest written; OVA has no integrity check.",
         }
+
+    def verify_ova(self, path: Path) -> dict:
+        """Verify an OVA produced by ``export_ova`` against its SHA-256
+        manifest. Pure-Python; does not call VBoxManage, does not
+        validate the OVF XML itself. Checks:
+
+        - The OVA is a valid tar archive
+        - A ``*.mf`` manifest entry exists inside
+        - Every file the manifest lists is present in the archive and
+          hashes to the manifest value
+
+        Returns ``{"ok": bool, "path": str, "entries": [{...}],
+        "mismatches": [...], "missing": [...], "extra": [...], "note": ...}``.
+        Never raises on a bad archive -- reports the problem in the
+        dict so callers can surface it cleanly.
+
+        The VirtualBox-generated manifest format is one line per file:
+        ``SHA256 (filename)= <hex>``. Older exports may use the legacy
+        ``SHA1 (filename)= <hex>`` format; we accept either.
+        """
+        import hashlib as _hashlib
+        import re as _re
+        import tarfile as _tarfile
+        path = Path(path).expanduser()
+        result = {
+            "ok": False, "path": str(path), "entries": [],
+            "mismatches": [], "missing": [], "extra": [], "note": None,
+        }
+        if not path.is_file():
+            result["note"] = f"OVA not found: {path}"
+            return result
+        try:
+            tf = _tarfile.open(str(path), "r")
+        except (_tarfile.TarError, OSError) as exc:
+            result["note"] = f"OVA is not a valid tar archive: {exc}"
+            return result
+        try:
+            members = {m.name: m for m in tf.getmembers() if m.isfile()}
+            manifest_names = [n for n in members if n.endswith(".mf")]
+            if not manifest_names:
+                result["note"] = ("no .mf manifest inside the OVA "
+                                  "(was it exported with --no-manifest?)")
+                return result
+            manifest_name = manifest_names[0]
+            raw = tf.extractfile(manifest_name)
+            manifest_text = raw.read().decode("utf-8", errors="replace") \
+                if raw else ""
+            # Parse: "SHA256 (filename)= hex" or "SHA1 (filename)= hex"
+            entry_re = _re.compile(
+                r"^(SHA(?:1|256))\s*\(([^)]+)\)\s*=\s*([0-9a-fA-F]+)\s*$")
+            manifest_entries: list[tuple[str, str, str]] = []
+            for line in manifest_text.splitlines():
+                m = entry_re.match(line.strip())
+                if m:
+                    manifest_entries.append(
+                        (m.group(1).upper(), m.group(2), m.group(3).lower()))
+            if not manifest_entries:
+                result["note"] = ("manifest found but no SHA1/SHA256 entries "
+                                  "could be parsed")
+                return result
+            # Compute and compare
+            manifest_files = set()
+            for algo, fname, expected in manifest_entries:
+                manifest_files.add(fname)
+                if fname not in members:
+                    result["missing"].append(fname)
+                    result["entries"].append({
+                        "file": fname, "algo": algo,
+                        "expected": expected, "actual": None, "ok": False})
+                    continue
+                hasher = (_hashlib.sha256() if algo == "SHA256"
+                          else _hashlib.sha1())
+                data_stream = tf.extractfile(fname)
+                if data_stream is None:
+                    result["missing"].append(fname)
+                    result["entries"].append({
+                        "file": fname, "algo": algo,
+                        "expected": expected, "actual": None, "ok": False})
+                    continue
+                while True:
+                    chunk = data_stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                actual = hasher.hexdigest()
+                ok = actual == expected
+                if not ok:
+                    result["mismatches"].append(fname)
+                result["entries"].append({
+                    "file": fname, "algo": algo,
+                    "expected": expected, "actual": actual, "ok": ok})
+            # Files in the archive not listed in the manifest are worth
+            # reporting -- they'd be missed by a manifest-only check and
+            # could be unexpected additions.
+            for name in members:
+                if name == manifest_name:
+                    continue
+                if name not in manifest_files:
+                    result["extra"].append(name)
+            result["ok"] = (
+                not result["mismatches"]
+                and not result["missing"]
+                and bool(result["entries"]))
+            if result["ok"]:
+                result["note"] = (
+                    f"OK: {len(result['entries'])} file(s) verified")
+            else:
+                result["note"] = (
+                    f"{len(result['mismatches'])} mismatch(es), "
+                    f"{len(result['missing'])} missing, "
+                    f"{len(result['extra'])} extra file(s)")
+            return result
+        finally:
+            tf.close()
+
+    def list_ostypes(self) -> dict:
+        """Enumerate every OS type VirtualBox knows via
+        ``VBoxManage list ostypes --machinereadable``. The output is
+        what ``build-base --os-type ...`` wants; surfacing it here means
+        a user does not have to memorize or grep for the right string.
+
+        Returns ``{"ostypes": [{"id": str, "description": str,
+        "family_id": str, "64bit": bool}]}`` parsed from the key-value
+        stream VBoxManage emits with --machinereadable.
+        """
+        output = self.vbox.run("list", "ostypes", "--machinereadable",
+                               check=False)
+        import re as _re
+        entries: list[dict] = []
+        current: dict = {}
+        for line in output.splitlines():
+            # Key can contain spaces ("64 bit"), so match greedily up to =
+            m = _re.match(r'^([^=]+?)="(.*)"$', line)
+            if not m:
+                continue
+            key, value = m.group(1).strip(), m.group(2)
+            if key == "ID":
+                if current:
+                    entries.append(current)
+                current = {"id": value, "description": "",
+                           "family_id": "", "64bit": False}
+            elif key == "Description" and current:
+                current["description"] = value
+            elif key == "Family_ID" and current:
+                current["family_id"] = value
+            elif key == "64 bit" and current:
+                current["64bit"] = value == "true"
+        if current:
+            entries.append(current)
+        self._log("list_ostypes", count=len(entries))
+        return {"ostypes": entries}
 
     def metrics_setup(self, name: str, period_seconds: int = 5,
                       samples_to_keep: int = 1200) -> dict:
@@ -5137,6 +5288,20 @@ def build_parser() -> argparse.ArgumentParser:
                               help="include attached DVD images in the OVA "
                                    "(off by default so the sample ISO does not ship with it)")
 
+    verify_ova_cmd = sub.add_parser(
+        "verify-ova", parents=[common],
+        help="verify an OVA archive against its SHA-256 manifest (complements `export`)",
+    )
+    verify_ova_cmd.add_argument("path", type=Path,
+                                 help="path to the .ova file to verify")
+    verify_ova_cmd.add_argument("--json", action="store_true",
+                                 help="emit the full verification result as JSON")
+
+    sub.add_parser(
+        "list-ostypes", parents=[common],
+        help="list VirtualBox OS type strings that `build-base --os-type` accepts",
+    )
+
     metrics_cmd = sub.add_parser(
         "metrics", parents=[common],
         help="host-side telemetry from the hypervisor (CPU/RAM/disk/net); setup or query",
@@ -5879,6 +6044,24 @@ def main(argv: list[str] | None = None) -> int:
                 include_iso=args.include_iso)
             print(f"Exported {result['name']} -> {result['out']}")
             print(result["note"])
+        elif args.command == "verify-ova":
+            result = lab.verify_ova(args.path)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(f"OVA: {result['path']}")
+                print(f"  {result['note']}")
+                for entry in result["entries"]:
+                    status = "OK" if entry["ok"] else "FAIL"
+                    print(f"  [{status}] {entry['algo']} {entry['file']}")
+                for extra in result["extra"]:
+                    print(f"  [extra] {extra}")
+            return 0 if result["ok"] else 2
+        elif args.command == "list-ostypes":
+            result = lab.list_ostypes()
+            for entry in result["ostypes"]:
+                bits = " (64-bit)" if entry["64bit"] else " (32-bit)"
+                print(f"{entry['id']:<24} {entry['description']}{bits}")
         elif args.command == "metrics":
             if args.action == "setup":
                 result = lab.metrics_setup(
