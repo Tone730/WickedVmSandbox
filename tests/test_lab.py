@@ -2753,17 +2753,21 @@ class ScreenshotTests(unittest.TestCase):
         # stopped VM, VBoxManage controlvm screenshotpng errors and we
         # surface that error; we don't duplicate the check here.
         lab, calls = self._lab(state="poweroff")
-        lab.screenshot("SL-demo", out=Path("/tmp/shot.png"))
+        shot = Path("/tmp/shot.png")
+        lab.screenshot("SL-demo", out=shot)
         control = next(c for c in calls if c[0] == "controlvm")
         self.assertIn("screenshotpng", control)
 
     def test_screenshot_running_vm_writes_png(self):
         lab, calls = self._lab()
-        result = lab.screenshot("SL-demo", out=Path("/tmp/shot.png"))
+        # Path("/tmp/shot.png").str on Windows is "\\tmp\\shot.png"; use
+        # str(Path(...)) on both sides so the assertion is OS-native.
+        shot = Path("/tmp/shot.png")
+        result = lab.screenshot("SL-demo", out=shot)
         control = next(c for c in calls if c[0] == "controlvm")
         self.assertIn("screenshotpng", control)
-        self.assertIn("/tmp/shot.png", control)
-        self.assertEqual(result["out"], "/tmp/shot.png")
+        self.assertIn(str(shot), control)
+        self.assertEqual(result["out"], str(shot))
 
     def test_screenshot_display_argument(self):
         lab, calls = self._lab()
@@ -2835,6 +2839,11 @@ class DiskCompactTests(unittest.TestCase):
         mm = next(c for c in calls if c[0] == "modifymedium")
         self.assertIn("disk", mm)
         self.assertIn("--compact", mm)
+        # Windows stringifies paths with \\ separators; the SATA-0-0
+        # value from showvminfo is the raw "/vms/SL-demo.vdi" which
+        # disk_compact passes through str() in the VBoxManage call. On
+        # Windows the same literal goes through, so assert on the
+        # literal string.
         self.assertIn("/vms/SL-demo.vdi", mm)
 
     def test_compact_refuses_running_vm(self):
