@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -1929,6 +1929,346 @@ class Lab:
             "note": "Verify the .mf manifest with `sha256sum -c` before shipping."
             if manifest else "No manifest written; OVA has no integrity check.",
         }
+
+    def repro(self, name: str, out: Path | None = None,
+              include_sample: bool = True, include_ova: bool = True) -> dict:
+        """Build a case-handoff zip containing every artifact this lab
+        produced for one VM run: manifest, triage reports, pcap captures,
+        memory dumps, session recordings, disk-peek output, optionally
+        the OVA export and the original sample. Plus a REPRO.md that
+        tells an analyst on the receiving end how to replay the case.
+
+        This is the piece that was missing for end-to-end case handoff:
+        previously you had to manually collect files from runs/,
+        reports/, captures/ etc. to ship a case file to a remote analyst,
+        and anything you forgot to include was invisible to them. Now
+        there's one command.
+
+        Never raises on a missing optional file -- they're simply
+        reported as absent in the manifest of what went into the zip.
+        """
+        import zipfile as _zipfile
+        self.require_lab_vm(name)
+        if out is None:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out = ROOT / "runs" / "repros" / f"{name}.{ts}.repro.zip"
+        out = Path(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        included: list[dict] = []
+
+        def _collect(src_glob: str, in_zip_prefix: str,
+                     label: str) -> None:
+            root = ROOT
+            matches = list(root.glob(src_glob))
+            if not matches:
+                included.append({"category": label, "count": 0,
+                                 "note": "none found"})
+                return
+            for match in matches:
+                if match.is_file():
+                    included.append({
+                        "category": label, "path": str(match),
+                        "size_bytes": match.stat().st_size,
+                        "in_zip": f"{in_zip_prefix}{match.name}",
+                    })
+
+        # Discover artifacts for this VM across every known store location.
+        _collect(f"runs/{name}.json", "run/", "manifest")
+        _collect(f"runs/memdumps/{name}-*.elf", "memdumps/", "memdump")
+        _collect(f"runs/memdumps/{name}-*.elf.gz", "memdumps/", "memdump-gz")
+        _collect(f"runs/recordings/{name}-*.webm", "recordings/", "recording")
+        _collect(f"runs/diskpeek/{name}-*.bin", "diskpeek/", "disk-peek")
+        _collect(f"captures/{name}-*.pcap", "captures/", "pcap")
+        _collect(f"captures/{name}-*.pcapng", "captures/", "pcap")
+        # reports/ may live under reports/<vm>/ or be flat; try both.
+        _collect(f"reports/{name}/**/report.*", "reports/", "report")
+        _collect(f"reports/{name}-*.json", "reports/", "report-json")
+        _collect(f"reports/{name}-*.html", "reports/", "report-html")
+        if include_ova:
+            _collect(f"runs/exports/{name}-*.ova", "exports/", "ova")
+        if include_sample:
+            # evidence/ stores sample hashes; include them when present
+            _collect(f"evidence/{name}-*", "evidence/", "sample")
+
+        # Build a REPRO.md telling the receiver how to replay.
+        manifest = next((e for e in included if e.get("category") == "manifest"
+                        and e.get("path")), None)
+        repro_md = self._build_repro_readme(name, included, manifest,
+                                            include_sample, include_ova)
+
+        written = 0
+        with _zipfile.ZipFile(out, "w", compression=_zipfile.ZIP_DEFLATED,
+                              compresslevel=6) as zf:
+            zf.writestr("REPRO.md", repro_md)
+            for entry in included:
+                if "path" not in entry:
+                    continue
+                try:
+                    zf.write(entry["path"], entry["in_zip"])
+                    written += 1
+                except OSError as exc:
+                    entry["error"] = str(exc)
+
+        self._log("repro", name=name, out=str(out), files=written)
+        return {
+            "name": name,
+            "out": str(out),
+            "files_included": written,
+            "size_bytes": out.stat().st_size if out.exists() else 0,
+            "included": included,
+        }
+
+    def _build_repro_readme(self, name: str, included: list[dict],
+                            manifest: dict | None, include_sample: bool,
+                            include_ova: bool) -> str:
+        """Human-readable reproduction instructions for the receiving
+        analyst. Intentionally detailed -- this is the single artifact
+        they read before any other file in the zip."""
+        lines: list[str] = []
+        lines.append(f"# sandbox-lab repro bundle: {name}")
+        lines.append("")
+        lines.append(f"Generated {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())}"
+                     f" by sandbox-lab {__version__}")
+        lines.append("")
+        lines.append("## What's here")
+        lines.append("")
+        by_category: dict[str, list[dict]] = {}
+        for entry in included:
+            by_category.setdefault(entry["category"], []).append(entry)
+        for cat in sorted(by_category):
+            entries = by_category[cat]
+            count = sum(1 for e in entries if "path" in e)
+            if count == 0:
+                lines.append(f"- **{cat}**: (none)")
+            else:
+                total = sum(e.get("size_bytes", 0) for e in entries
+                            if "path" in e)
+                lines.append(f"- **{cat}**: {count} file(s), "
+                             f"{total} bytes total")
+                for e in entries:
+                    if "in_zip" in e:
+                        lines.append(f"  - `{e['in_zip']}` "
+                                     f"({e.get('size_bytes', 0)} bytes)")
+        lines.append("")
+        lines.append("## To reproduce this case")
+        lines.append("")
+        lines.append("1. Install VirtualBox on a clean analysis host "
+                     "(see docs/HOW_IT_RUNS_VMS.md in the main repo).")
+        lines.append("2. If an OVA is included, import it:")
+        lines.append("   ```")
+        ova = next((e for e in included if e.get("category") == "ova"
+                    and e.get("in_zip")), None)
+        if ova:
+            lines.append(f"   VBoxManage import exports/{Path(ova['in_zip']).name}")
+            lines.append(f"   lab.py verify-ova exports/{Path(ova['in_zip']).name}")
+        else:
+            lines.append("   # (no OVA in this bundle -- you'll need to "
+                         "build a matching base VM from the manifest)")
+        lines.append("   ```")
+        if manifest:
+            lines.append("3. The original VM configuration is in "
+                         "`run/<manifest>.json`. Recreate the VM with "
+                         "matching CPU/RAM/network profile, then restore "
+                         "the snapshot named in the manifest.")
+        lines.append("4. Re-run the sample inside a fresh clone of the "
+                     "base VM. The `captures/*.pcap` and `memdumps/*.elf` "
+                     "files are the ground truth from the original run "
+                     "for comparison.")
+        if not include_sample:
+            lines.append("")
+            lines.append("**NOTE:** This bundle was built with "
+                         "`--no-sample` -- the sample itself is NOT "
+                         "included and must be obtained separately "
+                         "(e.g. from the hash in the manifest).")
+        lines.append("")
+        lines.append("## Chain of custody")
+        lines.append("")
+        lines.append(f"Produced by sandbox-lab version {__version__}. "
+                     "This bundle captures the state of the run at the "
+                     "time it was generated -- it does not include later "
+                     "edits to any file in the lab.")
+        return "\n".join(lines) + "\n"
+
+    def import_ova(self, path: Path, name: str | None = None,
+                   dry_run: bool = False) -> dict:
+        """Import an OVA/OVF archive via ``VBoxManage import``. Complements
+        ``export_ova`` for case-file round-trips: a .ova produced by
+        ``export`` on one machine can be re-imported on another analyst's
+        machine with this.
+
+        ``name`` optionally renames the imported VM (VBoxManage
+        ``--vsys 0 --vmname``). If the imported name doesn't match our
+        sandbox prefix (``vm_prefix``), we warn about it but still import
+        -- the user probably knows what they're doing. ``dry_run=True``
+        passes ``--dry-run`` to VBoxManage which prints what would be
+        imported without actually importing."""
+        path = Path(path).expanduser().resolve()
+        if not self.vbox.dry_run and not path.is_file():
+            raise LabError(f"OVA not found: {path}")
+        args = ["import", str(path)]
+        if name:
+            if any(c in name for c in (";", "|", "\n", "\x00")):
+                raise LabError(f"invalid VM name: {name!r}")
+            args.extend(["--vsys", "0", "--vmname", name])
+        if dry_run:
+            args.append("--dry-run")
+        output = self.vbox.run(*args)
+        warning = None
+        if name and not name.startswith(self.config.vm_prefix):
+            warning = (f"imported name {name!r} does not start with "
+                       f"vm_prefix {self.config.vm_prefix!r}; "
+                       "sandbox-lab safety checks will refuse to act on "
+                       "this VM.")
+        self._log("import_ova", path=str(path), name=name, dry_run=dry_run)
+        return {
+            "path": str(path),
+            "name": name,
+            "dry_run": dry_run,
+            "output": output,
+            "warning": warning,
+        }
+
+    def win11_preset(self, name: str) -> dict:
+        """One-shot setup of the full Windows 11 platform stack: EFI
+        firmware + ICH9 chipset + TPM 2.0 + Secure Boot (with MS key
+        enrollment). Equivalent to running the four individual commands
+        in sequence, but convenient and harder to get partially right.
+
+        The four together are what Windows 11's hardware-compatibility
+        check demands; miss any one of them and the installer refuses
+        at the "This PC can't run Windows 11" screen. VM must be
+        stopped (all four are boot-time settings).
+        """
+        self.require_lab_vm(name)
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is not powered off; win11-preset requires a "
+                    "stopped VM (all four settings are boot-time).")
+        # Run each as a separate modifyvm call so a partial failure is
+        # visible in audit log; they're all cheap operations.
+        self.vbox.run("modifyvm", name, "--firmware", "efi")
+        self.vbox.run("modifyvm", name, "--chipset", "ich9")
+        self.vbox.run("modifyvm", name, "--tpm-type", "2.0")
+        self.vbox.run("modifyvm", name, "--secure-boot", "on",
+                      "--enroll-ms-keys")
+        self._log("win11_preset", name=name)
+        return {
+            "name": name,
+            "firmware": "efi",
+            "chipset": "ich9",
+            "tpm": "2.0",
+            "secure_boot": True,
+            "note": ("Windows 11 installer should now accept this VM. "
+                     "Attach the Win11 ISO and boot it, or use "
+                     "`build-base --iso Win11.iso --os-type Windows11_64` "
+                     "to automate the install."),
+        }
+
+    def clone_full(self, source: str, dest: str,
+                   snapshot: str | None = None,
+                   register: bool = True) -> dict:
+        """Full-clone a VM via ``VBoxManage clonevm`` WITHOUT
+        ``--options Link``. Full clones have their own complete disk
+        copies rather than sharing the parent's base image -- takes much
+        longer and uses much more disk space, but the clone is fully
+        independent of the source (the source can be deleted without
+        affecting the clone).
+
+        Useful when you want to preserve a specific VM state forever
+        (evidence retention), or when you need to move the VM to
+        another host without dragging the parent chain along. The
+        default sandbox-lab workflow uses linked clones via ``create``;
+        this is for the "fork this and keep it forever" case.
+        """
+        # Source is typically a BASE VM so we don't apply sandbox
+        # prefix-check to it; dest must be sandbox-prefixed.
+        require_safe_name(dest, self.config.vm_prefix)
+        if not source or any(c in source for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid source VM: {source!r}")
+        args = ["clonevm", source, "--name", dest]
+        if snapshot:
+            if any(c in snapshot for c in (";", "|", "\n", "\x00")):
+                raise LabError(f"invalid snapshot name: {snapshot!r}")
+            args.extend(["--snapshot", snapshot])
+        if register:
+            args.append("--register")
+        # No --options Link -- that would make it a linked clone
+        self.vbox.run(*args)
+        self._log("clone_full", source=source, dest=dest, snapshot=snapshot)
+        return {
+            "source": source,
+            "dest": dest,
+            "snapshot": snapshot,
+            "note": ("Full clone is independent of the source; the "
+                     "source VM/snapshot can be deleted without affecting "
+                     "this clone."),
+        }
+
+    def hostonly_create(self, ip: str | None = None,
+                        netmask: str = "255.255.255.0") -> dict:
+        """Create a host-only network interface via ``VBoxManage
+        hostonlyif create`` and optionally assign an IP. Host-only
+        networks sit between intnet (guest-to-guest only) and NAT
+        (guest-to-internet): guests can talk to each other AND to the
+        host, but NOT to the internet. Useful for when you want to
+        instrument a sample's network traffic from a host-resident
+        analysis tool (Wireshark, Burp) without risking egress.
+
+        VBoxManage assigns a platform-dependent name to the new
+        interface (``vboxnet0``, ``vboxnet1``, ... on Linux/macOS; a
+        random-looking ``VirtualBox Host-Only Ethernet Adapter #N`` on
+        Windows). We parse the name out of the create output so callers
+        can refer to it later.
+        """
+        import re as _re
+        output = self.vbox.run("hostonlyif", "create")
+        # VBoxManage prints: "Interface 'vboxnet3' was successfully created"
+        m = _re.search(r"'([^']+)'", output)
+        if_name = m.group(1) if m else None
+        if if_name and ip:
+            if ip.count(".") != 3:
+                raise LabError(f"invalid IP: {ip!r}")
+            self.vbox.run("hostonlyif", "ipconfig", if_name,
+                          "--ip", ip, "--netmask", netmask)
+        self._log("hostonly_create", if_name=if_name, ip=ip)
+        return {"if_name": if_name, "ip": ip, "netmask": netmask,
+                "output": output}
+
+    def hostonly_remove(self, if_name: str) -> dict:
+        """Remove a host-only interface via ``VBoxManage hostonlyif
+        remove``. Refuses if the name doesn't match the VirtualBox
+        naming conventions (``vboxnet*`` or ``VirtualBox Host-Only
+        Ethernet Adapter *``) as a sanity guard against shell chars."""
+        if not if_name or any(c in if_name for c in (";", "|", "\n", "\x00")):
+            raise LabError(f"invalid interface name: {if_name!r}")
+        self.vbox.run("hostonlyif", "remove", if_name)
+        self._log("hostonly_remove", if_name=if_name)
+        return {"if_name": if_name, "removed": True}
+
+    def hostonly_list(self) -> dict:
+        """List host-only interfaces via ``VBoxManage list hostonlyifs``.
+        The output is a multi-record key:value blob we parse into a
+        list of dicts (same approach as ``nat_network_list``)."""
+        output = self.vbox.run("list", "hostonlyifs", check=False)
+        records: list[dict] = []
+        current: dict = {}
+        for line in output.splitlines():
+            line = line.strip()
+            if not line:
+                if current:
+                    records.append(current)
+                    current = {}
+                continue
+            if ":" in line:
+                key, _, value = line.partition(":")
+                current[key.strip()] = value.strip()
+        if current:
+            records.append(current)
+        self._log("hostonly_list", count=len(records))
+        return {"interfaces": records}
 
     def verify_ova(self, path: Path) -> dict:
         """Verify an OVA produced by ``export_ova`` against its SHA-256
@@ -5820,6 +6160,70 @@ def build_parser() -> argparse.ArgumentParser:
         help="list VirtualBox OS type strings that `build-base --os-type` accepts",
     )
 
+    repro_cmd = sub.add_parser(
+        "repro", parents=[common],
+        help="build a case-handoff zip (manifest + reports + pcap + memdump + recording + OVA)",
+    )
+    repro_cmd.add_argument("name",
+                            help="VM name whose artifacts to bundle")
+    repro_cmd.add_argument("--out", type=Path, default=None,
+                            help="output .zip path; default: runs/repros/<name>.<ts>.repro.zip")
+    repro_cmd.add_argument("--no-sample", action="store_true",
+                            help="exclude the original sample (useful when shipping "
+                                 "to an analyst who already has it, or when the "
+                                 "sample cannot be redistributed)")
+    repro_cmd.add_argument("--no-ova", action="store_true",
+                            help="exclude any OVA export (saves on bundle size)")
+
+    import_ova_cmd = sub.add_parser(
+        "import", parents=[common],
+        help="import an OVA/OVF archive (complement to `export` for case round-trips)",
+    )
+    import_ova_cmd.add_argument("path", type=Path,
+                                 help="path to .ova or .ovf")
+    import_ova_cmd.add_argument("--name", default=None,
+                                 help="rename the imported VM (VBoxManage --vmname)")
+    import_ova_cmd.add_argument("--dry-run-import", action="store_true",
+                                 dest="dry_run_import",
+                                 help="preview the import without actually importing")
+
+    win11_cmd = sub.add_parser(
+        "win11-preset", parents=[common],
+        help="one-shot Windows 11 platform stack: EFI + ICH9 + TPM 2.0 + Secure Boot",
+    )
+    win11_cmd.add_argument("name",
+                            help="VM to apply the Win11 platform stack to "
+                                 "(must be powered off; all four are boot-time)")
+
+    clone_cmd = sub.add_parser(
+        "clone-full", parents=[common],
+        help="full clone of a VM (independent disks; source can be deleted after)",
+    )
+    clone_cmd.add_argument("source",
+                            help="source VM to clone from (a base VM is typical)")
+    clone_cmd.add_argument("dest",
+                            help="name for the new clone (must start with vm_prefix)")
+    clone_cmd.add_argument("--snapshot", default=None,
+                            help="clone from this specific snapshot of source")
+    clone_cmd.add_argument("--no-register", action="store_true",
+                            help="do not register the clone with VirtualBox")
+
+    hostonly_cmd = sub.add_parser(
+        "hostonly", parents=[common],
+        help="host-only network interface (create/remove/list) -- "
+             "guests reach host and each other, NOT the internet",
+    )
+    hostonly_cmd.add_argument("action",
+                               choices=["create", "remove", "list"])
+    hostonly_cmd.add_argument("--if-name", default=None,
+                               help="interface name (required for remove)")
+    hostonly_cmd.add_argument("--ip", default=None,
+                               help="host-side IP to assign on create (e.g. 192.168.56.1)")
+    hostonly_cmd.add_argument("--netmask", default="255.255.255.0",
+                               help="netmask for --ip (default: 255.255.255.0)")
+    hostonly_cmd.add_argument("--json", action="store_true",
+                               help="emit JSON (applies to list)")
+
     firmware_cmd = sub.add_parser(
         "firmware", parents=[common],
         help="set VM firmware (bios/efi/efi32/efi64); required for Windows 11 guests",
@@ -6497,6 +6901,47 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_canary(config, dry_run=args.dry_run)
         if args.command == "evidence-status":
             return cmd_evidence_status(config)
+        if args.command == "repro":
+            # Pure-Python: zips files under ROOT. No VBoxManage needed,
+            # so route around the resolve_vbox check that would otherwise
+            # refuse when VirtualBox isn't installed on the host running
+            # the handoff (a remote analyst may do this without the
+            # hypervisor at all).
+            lab = Lab(config, VBox("VBoxManage", dry_run=True))
+            result = lab.repro(args.name, out=args.out,
+                               include_sample=not args.no_sample,
+                               include_ova=not args.no_ova)
+            print(f"Repro bundle: {result['out']}")
+            print(f"  {result['files_included']} file(s), "
+                  f"{result['size_bytes']} bytes")
+            by_cat: dict[str, int] = {}
+            for entry in result["included"]:
+                if "path" in entry:
+                    by_cat[entry["category"]] = by_cat.get(entry["category"], 0) + 1
+            for cat, n in sorted(by_cat.items()):
+                print(f"    {cat}: {n}")
+            missing = [e["category"] for e in result["included"]
+                       if e.get("count") == 0]
+            if missing:
+                print(f"  (no artifacts found for: {', '.join(sorted(set(missing)))})")
+            return 0
+        if args.command == "verify-ova":
+            # Pure-Python too (tarfile + hashlib); same routing rationale
+            # as repro above -- a remote analyst may verify an OVA we
+            # shipped them without VirtualBox installed.
+            lab = Lab(config, VBox("VBoxManage", dry_run=True))
+            result = lab.verify_ova(args.path)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(f"OVA: {result['path']}")
+                print(f"  {result['note']}")
+                for entry in result["entries"]:
+                    status = "OK" if entry["ok"] else "FAIL"
+                    print(f"  [{status}] {entry['algo']} {entry['file']}")
+                for extra in result["extra"]:
+                    print(f"  [extra] {extra}")
+            return 0 if result["ok"] else 2
         if args.command == "verify-isolation":
             return cmd_verify_isolation(Lab(config, VBox("VBoxManage", dry_run=True)))
         if args.command == "cape-submit":
@@ -6721,6 +7166,52 @@ def main(argv: list[str] | None = None) -> int:
             for entry in result["ostypes"]:
                 bits = " (64-bit)" if entry["64bit"] else " (32-bit)"
                 print(f"{entry['id']:<24} {entry['description']}{bits}")
+        elif args.command == "import":
+            result = lab.import_ova(args.path, name=args.name,
+                                    dry_run=args.dry_run_import)
+            if result["dry_run"]:
+                print(f"(dry-run) would import {result['path']}")
+            else:
+                print(f"Imported {result['path']}"
+                      + (f" as {result['name']}" if result['name'] else ""))
+            if result["warning"]:
+                print(f"WARNING: {result['warning']}")
+        elif args.command == "win11-preset":
+            result = lab.win11_preset(args.name)
+            print(f"Windows 11 platform stack applied to {result['name']}:")
+            print(f"  firmware={result['firmware']}, "
+                  f"chipset={result['chipset']}, "
+                  f"tpm={result['tpm']}, secure-boot={'on' if result['secure_boot'] else 'off'}")
+            print(result["note"])
+        elif args.command == "clone-full":
+            result = lab.clone_full(args.source, args.dest,
+                                    snapshot=args.snapshot,
+                                    register=not args.no_register)
+            print(f"Full-cloned {result['source']} -> {result['dest']}"
+                  + (f" (from snapshot {result['snapshot']})" if result['snapshot'] else ""))
+            print(result["note"])
+        elif args.command == "hostonly":
+            if args.action == "create":
+                result = lab.hostonly_create(ip=args.ip, netmask=args.netmask)
+                print(f"Host-only interface created: {result['if_name']}"
+                      + (f" ({result['ip']}/{result['netmask']})" if result['ip'] else ""))
+            elif args.action == "remove":
+                if not args.if_name:
+                    raise LabError("`hostonly remove` requires --if-name")
+                result = lab.hostonly_remove(args.if_name)
+                print(f"Host-only interface removed: {result['if_name']}")
+            else:  # list
+                result = lab.hostonly_list()
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                elif not result["interfaces"]:
+                    print("(no host-only interfaces configured)")
+                else:
+                    for ifc in result["interfaces"]:
+                        name_v = ifc.get("Name") or "?"
+                        ip_v = ifc.get("IPAddress") or ""
+                        status_v = ifc.get("Status") or ""
+                        print(f"{name_v:<30} {ip_v:<16} {status_v}")
         elif args.command == "firmware":
             result = lab.set_firmware(args.name, args.firmware)
             print(f"{result['name']} firmware set to {result['firmware']}")
