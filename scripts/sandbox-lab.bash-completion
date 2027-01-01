@@ -42,7 +42,8 @@ _sandbox_lab_complete() {
         list-snapshots host-info verify-ova list-ostypes \
         firmware chipset boot-order vm-priority disk-throttle \
         disk-throttle-clear snapshot-delete snapshot-rename vm-extra \
-        tpm secure-boot snapshot-tree attach-empty-dvd nat-network dhcp-server"
+        tpm secure-boot snapshot-tree attach-empty-dvd nat-network dhcp-server \
+        repro import win11-preset clone-full hostonly"
 
     local global_flags="--config --dry-run --no-color --version --help"
 

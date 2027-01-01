@@ -1,5 +1,71 @@
 # Changelog
 
+## 1.9.0 — 2027-01-01
+
+Headline addition: **`repro` bundles** — one command produces a
+single-file case handoff with every artifact a sandbox-lab run
+generated. Plus four more capability-fillers that complete common
+workflows.
+
+**Case handoff (the big missing piece):**
+
+- `lab.py repro <vm> [--out PATH] [--no-sample] [--no-ova]` — build a
+  zip with manifest, triage reports, pcap captures, memory dumps,
+  session recordings, disk-peek output, OVA export (if present), and
+  optionally the original sample. Plus a `REPRO.md` inside that
+  walks the receiving analyst through reproducing the case on their
+  own machine. Previously you had to collect files from `runs/`,
+  `reports/`, `captures/` etc. by hand and anything you forgot was
+  invisible to the person you sent it to; now there's one command.
+  Pure-Python; routed around the VBoxManage check so a remote
+  analyst can run it on a host without VirtualBox installed.
+
+**OVA round-trip:**
+
+- `lab.py import <path> [--name NEW] [--dry-run-import]` — import an
+  OVA/OVF via `VBoxManage import`. Complements `export` for case
+  round-trips. Warns (but doesn't refuse) if the imported VM name
+  isn't `vm_prefix`-prefixed — sandbox-lab safety checks will
+  subsequently refuse to act on it. `--dry-run-import` passes
+  VBoxManage's own `--dry-run` for a preview without touching state.
+
+**Windows 11 one-shot:**
+
+- `lab.py win11-preset <vm>` — apply the full Windows 11 platform
+  stack (EFI firmware + ICH9 chipset + TPM 2.0 + Secure Boot with
+  auto-enrolled Microsoft UEFI keys) in one command instead of
+  four. Miss any one and the Win11 installer refuses at the
+  "This PC can't run Windows 11" screen; this makes it harder to
+  get partially right.
+
+**Full clone (alongside the existing linked clones):**
+
+- `lab.py clone-full <source> <dest> [--snapshot SNAP] [--no-register]` —
+  `VBoxManage clonevm` WITHOUT `--options Link`. Full clones have
+  their own disk copies rather than sharing the parent — longer to
+  build and more disk, but fully independent of the source (which
+  can be deleted without affecting the clone). For "fork this state
+  and keep it forever" scenarios: evidence retention, moving a VM to
+  another host.
+
+**Host-only networking:**
+
+- `lab.py hostonly create/remove/list [--ip IP --netmask MASK]` —
+  host-only interfaces via `VBoxManage hostonlyif`. These sit
+  between intnet (guest-to-guest only) and NAT (guest-to-internet):
+  guests can talk to each other AND to the host, but NOT to the
+  internet. Useful for instrumenting a sample's traffic from a
+  host-resident tool (Wireshark, Burp) without risking egress.
+
+**Also fixed**: `verify-ova` was previously gated on VBoxManage
+being installed (it's pure Python and doesn't need it). Same routing
+fix that `repro` uses.
+
+**Tests:** +29 new. Total **939 tests passing** (up from 910).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+83 → 89. Version 1.8.0 → 1.9.0.
+
 ## 1.8.0 — 2027-01-01
 
 Completes the **Windows 11 platform stack** (TPM + Secure Boot, on

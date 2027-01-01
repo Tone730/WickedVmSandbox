@@ -2405,6 +2405,330 @@ class DhcpServerTests(unittest.TestCase):
         self.assertIn("sandbox-net", rm)
 
 
+class ReproBundleTests(unittest.TestCase):
+    """Case-handoff zip builder: collects everything from a run into
+    one .zip plus a REPRO.md with reproduction instructions."""
+
+    def _lab(self):
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                if args == ("list", "vms"):
+                    return '"SL-demo" {xxxx-0}\n'
+                return ""
+        return Lab(LabConfig(), FakeVBox("VBoxManage"))
+
+    def _seed(self, tmp):
+        """Populate a fake ROOT with a typical post-run layout."""
+        root = Path(tmp)
+        (root / "runs").mkdir()
+        (root / "runs" / "memdumps").mkdir()
+        (root / "runs" / "recordings").mkdir()
+        (root / "runs" / "diskpeek").mkdir()
+        (root / "captures").mkdir()
+        (root / "reports" / "SL-demo").mkdir(parents=True)
+        (root / "evidence").mkdir()
+        # Build the artifacts
+        (root / "runs" / "SL-demo.json").write_text(
+            '{"name":"SL-demo","base_vm":"Win11Base"}')
+        (root / "runs" / "memdumps" / "SL-demo-20270101T000000Z.elf") \
+            .write_bytes(b"\x7fELF" + b"\x00" * 16)
+        (root / "runs" / "recordings" / "SL-demo-20270101T000000Z.webm") \
+            .write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 16)
+        (root / "runs" / "diskpeek" / "SL-demo-0x1be-64.20270101T000000Z.bin") \
+            .write_bytes(b"\x55\xaa" + b"\x00" * 62)
+        (root / "captures" / "SL-demo-20270101.pcap") \
+            .write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 20)
+        (root / "reports" / "SL-demo" / "report.json") \
+            .write_text('{"verdict": "SUSPICIOUS"}')
+        (root / "reports" / "SL-demo" / "report.html") \
+            .write_text("<html><body>verdict</body></html>")
+        return root
+
+    def test_bundles_all_artifact_categories(self):
+        import zipfile as _zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._seed(tmp)
+            lab_module.ROOT = root
+            try:
+                lab = self._lab()
+                result = lab.repro("SL-demo",
+                                   out=root / "bundle.zip",
+                                   include_sample=False)
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertTrue(result["out"].endswith("bundle.zip"))
+            self.assertGreaterEqual(result["files_included"], 5)
+            # Verify zip contains REPRO.md + each artifact
+            with _zipfile.ZipFile(result["out"]) as zf:
+                names = zf.namelist()
+                self.assertIn("REPRO.md", names)
+                self.assertTrue(any(n.startswith("run/") for n in names))
+                self.assertTrue(any(n.startswith("memdumps/") for n in names))
+                self.assertTrue(any(n.startswith("recordings/") for n in names))
+                self.assertTrue(any(n.startswith("diskpeek/") for n in names))
+                self.assertTrue(any(n.startswith("captures/") for n in names))
+                self.assertTrue(any(n.startswith("reports/") for n in names))
+                # REPRO.md mentions the VM name
+                repro = zf.read("REPRO.md").decode()
+                self.assertIn("SL-demo", repro)
+                self.assertIn("reproduce", repro.lower())
+
+    def test_missing_artifacts_reported_not_errored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runs").mkdir()
+            # Only a manifest exists; everything else absent
+            (root / "runs" / "SL-demo.json").write_text('{"name":"SL-demo"}')
+            lab_module.ROOT = root
+            try:
+                lab = self._lab()
+                result = lab.repro("SL-demo", out=root / "b.zip")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            # Manifest counted, other categories reported as absent
+            cats_with_none = [e["category"] for e in result["included"]
+                              if e.get("count") == 0]
+            self.assertIn("memdump", cats_with_none)
+            self.assertIn("pcap", cats_with_none)
+
+    def test_no_sample_flag_mentioned_in_readme(self):
+        import zipfile as _zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._seed(tmp)
+            lab_module.ROOT = root
+            try:
+                lab = self._lab()
+                result = lab.repro("SL-demo", out=root / "b.zip",
+                                   include_sample=False)
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            with _zipfile.ZipFile(result["out"]) as zf:
+                repro = zf.read("REPRO.md").decode()
+                self.assertIn("--no-sample", repro)
+
+    def test_rejects_non_lab_vm(self):
+        lab = self._lab()
+        with self.assertRaises(LabError):
+            lab.repro("PersonalVM")
+
+
+class ImportOvaTests(unittest.TestCase):
+    def _lab(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return "imported\n"
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_import_missing_file_raises(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.import_ova(Path("/nope/missing.ova"))
+        self.assertIn("not found", str(ctx.exception))
+
+    def test_import_happy_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = Path(tmp) / "case.ova"
+            ova.write_bytes(b"fake ova")
+            lab, calls = self._lab()
+            result = lab.import_ova(ova)
+            self.assertFalse(result["dry_run"])
+            imp = next(c for c in calls if c[0] == "import")
+            self.assertEqual(imp[1], str(ova.resolve()))
+
+    def test_import_with_rename_sets_vmname(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = Path(tmp) / "case.ova"
+            ova.write_bytes(b"x")
+            lab, calls = self._lab()
+            result = lab.import_ova(ova, name="SL-reimported")
+            imp = next(c for c in calls if c[0] == "import")
+            self.assertIn("--vmname", imp)
+            self.assertIn("SL-reimported", imp)
+            self.assertIsNone(result["warning"])
+
+    def test_import_warns_if_name_not_prefixed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = Path(tmp) / "case.ova"
+            ova.write_bytes(b"x")
+            lab, _ = self._lab()
+            result = lab.import_ova(ova, name="not-prefixed-vm")
+            self.assertIsNotNone(result["warning"])
+            self.assertIn("vm_prefix", result["warning"])
+
+    def test_import_dry_run_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = Path(tmp) / "case.ova"
+            ova.write_bytes(b"x")
+            lab, calls = self._lab()
+            lab.import_ova(ova, dry_run=True)
+            imp = next(c for c in calls if c[0] == "import")
+            self.assertIn("--dry-run", imp)
+
+    def test_import_rejects_shell_chars_in_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ova = Path(tmp) / "case.ova"
+            ova.write_bytes(b"x")
+            lab, _ = self._lab()
+            with self.assertRaises(LabError):
+                lab.import_ova(ova, name="bad;name")
+
+
+class Win11PresetTests(unittest.TestCase):
+    """One-shot Windows 11 platform stack: firmware + chipset + TPM +
+    Secure Boot all in one call."""
+
+    def _lab(self, state="poweroff"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_issues_all_four_settings(self):
+        lab, calls = self._lab()
+        result = lab.win11_preset("SL-demo")
+        modify_calls = [c for c in calls if c[0] == "modifyvm"]
+        flat = " ".join(c for call in modify_calls for c in call)
+        self.assertIn("--firmware", flat)
+        self.assertIn("efi", flat)
+        self.assertIn("--chipset", flat)
+        self.assertIn("ich9", flat)
+        self.assertIn("--tpm-type", flat)
+        self.assertIn("2.0", flat)
+        self.assertIn("--secure-boot", flat)
+        self.assertIn("--enroll-ms-keys", flat)
+        self.assertTrue(result["secure_boot"])
+        self.assertEqual(result["tpm"], "2.0")
+
+    def test_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError):
+            lab.win11_preset("SL-demo")
+
+    def test_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.win11_preset("PersonalVM")
+
+
+class CloneFullTests(unittest.TestCase):
+    def _lab(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_full_clone_does_not_pass_link_option(self):
+        lab, calls = self._lab()
+        lab.clone_full("Win11Base", "SL-fork1", snapshot="clean")
+        clone = next(c for c in calls if c[0] == "clonevm")
+        self.assertIn("--snapshot", clone)
+        self.assertIn("clean", clone)
+        self.assertIn("--register", clone)
+        # A linked clone would have "--options Link"; full clone must NOT
+        flat = " ".join(clone)
+        self.assertNotIn("Link", flat)
+
+    def test_full_clone_without_snapshot_ok(self):
+        lab, calls = self._lab()
+        lab.clone_full("Win11Base", "SL-fork2")
+        clone = next(c for c in calls if c[0] == "clonevm")
+        self.assertNotIn("--snapshot", clone)
+
+    def test_full_clone_requires_sandbox_prefix_on_dest(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.clone_full("Win11Base", "NotPrefixed")
+
+    def test_full_clone_rejects_shell_chars_in_source(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.clone_full("bad;source", "SL-fork3")
+
+    def test_no_register_omits_register_flag(self):
+        lab, calls = self._lab()
+        lab.clone_full("Win11Base", "SL-fork4", register=False)
+        clone = next(c for c in calls if c[0] == "clonevm")
+        self.assertNotIn("--register", clone)
+
+
+class HostonlyTests(unittest.TestCase):
+    """Host-only interface create/remove/list."""
+
+    def _lab(self, create_output="Interface 'vboxnet0' was successfully created",
+             list_output=""):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[:2] == ("hostonlyif", "create"):
+                    return create_output
+                if args[:2] == ("list", "hostonlyifs"):
+                    return list_output
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_create_parses_interface_name(self):
+        lab, _ = self._lab()
+        result = lab.hostonly_create()
+        self.assertEqual(result["if_name"], "vboxnet0")
+
+    def test_create_with_ip_sets_ipconfig(self):
+        lab, calls = self._lab()
+        lab.hostonly_create(ip="192.168.56.1")
+        ipconfig = next(c for c in calls if c[0] == "hostonlyif"
+                        and "ipconfig" in c)
+        self.assertIn("--ip", ipconfig)
+        self.assertIn("192.168.56.1", ipconfig)
+        self.assertIn("--netmask", ipconfig)
+
+    def test_create_rejects_malformed_ip(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.hostonly_create(ip="not-an-ip")
+
+    def test_remove(self):
+        lab, calls = self._lab()
+        lab.hostonly_remove("vboxnet0")
+        rm = next(c for c in calls if c[:2] == ["hostonlyif", "remove"])
+        self.assertIn("vboxnet0", rm)
+
+    def test_remove_rejects_shell_chars(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.hostonly_remove("bad;iface")
+
+    def test_list_parses_records(self):
+        lab, _ = self._lab(list_output=(
+            "Name: vboxnet0\n"
+            "IPAddress: 192.168.56.1\n"
+            "Status: Up\n"
+            "\n"
+            "Name: vboxnet1\n"
+            "IPAddress: 192.168.57.1\n"
+            "Status: Down\n"
+        ))
+        result = lab.hostonly_list()
+        self.assertEqual(len(result["interfaces"]), 2)
+        self.assertEqual(result["interfaces"][0]["Name"], "vboxnet0")
+        self.assertEqual(result["interfaces"][1]["Status"], "Down")
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -2623,6 +2947,43 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.command, "dhcp-server")
         self.assertEqual(args.action, "add")
         self.assertEqual(args.server_ip, "10.42.0.1")
+
+    def test_repro_parses(self):
+        args = self.parser.parse_args([
+            "repro", "SL-demo", "--out", "/tmp/bundle.zip",
+            "--no-sample", "--no-ova",
+        ])
+        self.assertEqual(args.command, "repro")
+        self.assertTrue(args.no_sample)
+        self.assertTrue(args.no_ova)
+
+    def test_import_parses(self):
+        args = self.parser.parse_args([
+            "import", "/tmp/case.ova", "--name", "SL-reimported",
+        ])
+        self.assertEqual(args.command, "import")
+        self.assertEqual(args.name, "SL-reimported")
+
+    def test_win11_preset_parses(self):
+        args = self.parser.parse_args(["win11-preset", "SL-demo"])
+        self.assertEqual(args.command, "win11-preset")
+
+    def test_clone_full_parses(self):
+        args = self.parser.parse_args([
+            "clone-full", "Win11Base", "SL-fork1", "--snapshot", "clean",
+        ])
+        self.assertEqual(args.command, "clone-full")
+        self.assertEqual(args.source, "Win11Base")
+        self.assertEqual(args.dest, "SL-fork1")
+
+    def test_hostonly_parses(self):
+        args = self.parser.parse_args([
+            "hostonly", "create",
+            "--ip", "192.168.56.1", "--netmask", "255.255.255.0",
+        ])
+        self.assertEqual(args.command, "hostonly")
+        self.assertEqual(args.action, "create")
+        self.assertEqual(args.ip, "192.168.56.1")
 
 
 if __name__ == "__main__":
