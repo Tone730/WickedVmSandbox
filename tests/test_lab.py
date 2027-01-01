@@ -2729,6 +2729,267 @@ class HostonlyTests(unittest.TestCase):
         self.assertEqual(result["interfaces"][1]["Status"], "Down")
 
 
+class ScreenshotTests(unittest.TestCase):
+    """VBoxManage controlvm screenshotpng wrapper. Biggest missing
+    capability vs. other malware-analysis sandboxes -- visual evidence
+    is a core artifact."""
+
+    def _lab(self, state="running"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_screenshot_no_precheck_relies_on_vboxmanage(self):
+        # We deliberately do NOT pre-check VMState==running in the
+        # method -- cmd_run's best-effort screenshot flow depends on the
+        # method not raising before VBoxManage gets a chance to. On a
+        # stopped VM, VBoxManage controlvm screenshotpng errors and we
+        # surface that error; we don't duplicate the check here.
+        lab, calls = self._lab(state="poweroff")
+        lab.screenshot("SL-demo", out=Path("/tmp/shot.png"))
+        control = next(c for c in calls if c[0] == "controlvm")
+        self.assertIn("screenshotpng", control)
+
+    def test_screenshot_running_vm_writes_png(self):
+        lab, calls = self._lab()
+        result = lab.screenshot("SL-demo", out=Path("/tmp/shot.png"))
+        control = next(c for c in calls if c[0] == "controlvm")
+        self.assertIn("screenshotpng", control)
+        self.assertIn("/tmp/shot.png", control)
+        self.assertEqual(result["out"], "/tmp/shot.png")
+
+    def test_screenshot_display_argument(self):
+        lab, calls = self._lab()
+        lab.screenshot("SL-demo", out=Path("/tmp/shot.png"), display=2)
+        control = next(c for c in calls if c[0] == "controlvm")
+        self.assertIn("2", control)
+
+    def test_screenshot_rejects_bad_display(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.screenshot("SL-demo", display=-1)
+        with self.assertRaises(LabError):
+            lab.screenshot("SL-demo", display=99)
+
+    def test_screenshot_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.screenshot("PersonalVM")
+
+    def test_timelapse_takes_count_shots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Patch time.sleep to 0 so the test doesn't actually wait
+            import time as _t
+            orig_sleep = _t.sleep
+            _t.sleep = lambda s: None
+            try:
+                lab, calls = self._lab()
+                result = lab.screenshot_timelapse(
+                    "SL-demo", interval=0.5, count=5,
+                    out_dir=Path(tmp))
+            finally:
+                _t.sleep = orig_sleep
+            controlvm_calls = [c for c in calls if c[0] == "controlvm"
+                               and "screenshotpng" in c]
+            self.assertEqual(len(controlvm_calls), 5)
+            self.assertEqual(result["count"], 5)
+
+    def test_timelapse_rejects_bad_count(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.screenshot_timelapse("SL-demo", count=0)
+        with self.assertRaises(LabError):
+            lab.screenshot_timelapse("SL-demo", count=1001)
+
+    def test_timelapse_rejects_bad_interval(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.screenshot_timelapse("SL-demo", interval=0.1)
+        with self.assertRaises(LabError):
+            lab.screenshot_timelapse("SL-demo", interval=3700)
+
+
+class DiskCompactTests(unittest.TestCase):
+    def _lab(self, state="poweroff", disk="/vms/SL-demo.vdi"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return (f'VMState="{state}"\nSATA-0-0="{disk}"\n')
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_compact_issues_modifymedium_compact(self):
+        lab, calls = self._lab()
+        lab.disk_compact("SL-demo")
+        mm = next(c for c in calls if c[0] == "modifymedium")
+        self.assertIn("disk", mm)
+        self.assertIn("--compact", mm)
+        self.assertIn("/vms/SL-demo.vdi", mm)
+
+    def test_compact_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError) as ctx:
+            lab.disk_compact("SL-demo")
+        self.assertIn("stopped VM", str(ctx.exception))
+
+    def test_compact_reports_missing_disk(self):
+        lab, _ = self._lab(disk="none")
+        with self.assertRaises(LabError) as ctx:
+            lab.disk_compact("SL-demo")
+        self.assertIn("No disk found", str(ctx.exception))
+
+    def test_compact_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.disk_compact("PersonalVM")
+
+
+class VmGroupTests(unittest.TestCase):
+    def _lab(self, list_output=""):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[:2] == ("list", "groups"):
+                    return list_output
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_set_passes_comma_separated_groups(self):
+        lab, calls = self._lab()
+        lab.vm_group_set("SL-demo", ["/cases/inc-42", "/analyst/jane"])
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--groups", modify)
+        self.assertIn("/cases/inc-42,/analyst/jane", modify)
+
+    def test_set_rejects_groups_without_leading_slash(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.vm_group_set("SL-demo", ["no-slash"])
+
+    def test_set_rejects_shell_chars(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.vm_group_set("SL-demo", ["/bad;group"])
+
+    def test_set_rejects_empty(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.vm_group_set("SL-demo", [])
+
+    def test_clear_sets_group_to_root(self):
+        lab, calls = self._lab()
+        lab.vm_group_clear("SL-demo")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--groups", modify)
+        self.assertIn("/", modify)
+
+    def test_list_parses_quoted_group_names(self):
+        lab, _ = self._lab(list_output='"/"\n"/cases/inc-42"\n"/analyst/jane"\n')
+        result = lab.vm_group_list()
+        self.assertEqual(result["groups"],
+                         ["/", "/cases/inc-42", "/analyst/jane"])
+
+
+class CompareRunsTests(unittest.TestCase):
+    """Diff two run manifests -- useful for before/after or second-run
+    comparison."""
+
+    def _write_manifest(self, root, name, data):
+        runs = root / "runs"
+        runs.mkdir(exist_ok=True)
+        (runs / f"{name}.json").write_text(json.dumps(data))
+
+    def _lab(self):
+        return Lab(LabConfig(), VBox("VBoxManage", dry_run=True))
+
+    def test_identical_manifests_report_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifest(root, "a",
+                {"base_vm": "Win11Base", "cpus": 2})
+            self._write_manifest(root, "b",
+                {"base_vm": "Win11Base", "cpus": 2})
+            lab_module.ROOT = root
+            try:
+                result = self._lab().compare_runs("a", "b")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertTrue(result["identical"])
+            self.assertEqual(result["changed"], [])
+
+    def test_changed_field_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifest(root, "a",
+                {"base_vm": "Win11Base", "cpus": 2, "memory_mb": 2048})
+            self._write_manifest(root, "b",
+                {"base_vm": "Win11Base", "cpus": 4, "memory_mb": 2048})
+            lab_module.ROOT = root
+            try:
+                result = self._lab().compare_runs("a", "b")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertFalse(result["identical"])
+            self.assertEqual(len(result["changed"]), 1)
+            self.assertEqual(result["changed"][0]["key"], "cpus")
+            self.assertEqual(result["changed"][0]["a"], 2)
+            self.assertEqual(result["changed"][0]["b"], 4)
+
+    def test_only_in_one_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifest(root, "a", {"cpus": 2, "extra_old": "x"})
+            self._write_manifest(root, "b", {"cpus": 2, "extra_new": "y"})
+            lab_module.ROOT = root
+            try:
+                result = self._lab().compare_runs("a", "b")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertIn("extra_old", result["only_in_a"])
+            self.assertIn("extra_new", result["only_in_b"])
+
+    def test_missing_manifest_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runs").mkdir()
+            (root / "runs" / "a.json").write_text('{"cpus": 2}')
+            lab_module.ROOT = root
+            try:
+                with self.assertRaises(LabError) as ctx:
+                    self._lab().compare_runs("a", "never-existed")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertIn("not found", str(ctx.exception))
+
+    def test_corrupt_json_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runs").mkdir()
+            (root / "runs" / "a.json").write_text('{not valid')
+            (root / "runs" / "b.json").write_text('{"cpus": 2}')
+            lab_module.ROOT = root
+            try:
+                with self.assertRaises(LabError) as ctx:
+                    self._lab().compare_runs("a", "b")
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            self.assertIn("not valid JSON", str(ctx.exception))
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -3008,6 +3269,46 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.action, "use")
         self.assertEqual(args.name, "fast")
         self.assertEqual(args.args_str, "--memory-mb 8192")
+
+    def test_screenshot_parses(self):
+        args = self.parser.parse_args([
+            "screenshot", "SL-demo", "--out", "/tmp/shot.png", "--display", "1",
+        ])
+        self.assertEqual(args.command, "screenshot")
+        self.assertEqual(args.display, 1)
+
+    def test_timelapse_parses(self):
+        args = self.parser.parse_args([
+            "screenshot-timelapse", "SL-demo",
+            "--interval", "10", "--count", "6",
+        ])
+        self.assertEqual(args.command, "screenshot-timelapse")
+        self.assertEqual(args.count, 6)
+        self.assertEqual(args.interval, 10.0)
+
+    def test_disk_compact_parses(self):
+        args = self.parser.parse_args([
+            "disk-compact", "SL-demo", "--port", "0", "--device", "0",
+        ])
+        self.assertEqual(args.command, "disk-compact")
+        self.assertEqual(args.port, 0)
+
+    def test_vm_group_parses_multiple_group_flags(self):
+        args = self.parser.parse_args([
+            "vm-group", "set", "SL-demo",
+            "--group", "/cases/inc-42", "--group", "/analyst/jane",
+        ])
+        self.assertEqual(args.command, "vm-group")
+        self.assertEqual(args.group, ["/cases/inc-42", "/analyst/jane"])
+
+    def test_compare_runs_parses(self):
+        args = self.parser.parse_args([
+            "compare-runs", "SL-run-1", "SL-run-2", "--json",
+        ])
+        self.assertEqual(args.command, "compare-runs")
+        self.assertEqual(args.run_a, "SL-run-1")
+        self.assertEqual(args.run_b, "SL-run-2")
+        self.assertTrue(args.json)
 
 
 if __name__ == "__main__":
