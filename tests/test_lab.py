@@ -3526,6 +3526,63 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.command, "bulk-run")
         self.assertEqual(args.folder, Path("/tmp/samples"))
 
+    def test_preflight_parses(self):
+        args = self.parser.parse_args(["preflight", "--fix"])
+        self.assertEqual(args.command, "preflight")
+        self.assertTrue(args.fix)
+
+
+class PreflightTests(unittest.TestCase):
+    """Comprehensive readiness check. Structured so the test doesn't
+    care about color codes or exact messages -- it checks exit codes
+    and that the expected sections appear."""
+
+    def test_green_run_returns_zero_or_two_based_on_vboxmanage(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_root = lab_module.ROOT
+            lab_module.ROOT = Path(tmp)
+            try:
+                # Create expected directories so preflight sees them green
+                for d in ("runs", "reports", "evidence", "staging",
+                          "captures", "logs"):
+                    (Path(tmp) / d).mkdir()
+                # Drop a config.json too
+                (Path(tmp) / "config.json").write_text(
+                    '{"vboxmanage": "VBoxManage"}')
+                config = LabConfig()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = lab_module.cmd_preflight(config, fix=False)
+                text = out.getvalue()
+            finally:
+                lab_module.ROOT = orig_root
+            # On a box without VBoxManage, preflight fails (code 2).
+            # On one with it, it passes (code 0). Either is legitimate.
+            self.assertIn(code, (0, 2))
+            self.assertIn("preflight", text.lower())
+            self.assertIn("disk free", text.lower())
+
+    def test_fix_creates_missing_dirs(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_root = lab_module.ROOT
+            lab_module.ROOT = Path(tmp)
+            try:
+                # No dirs exist yet
+                config = LabConfig()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    lab_module.cmd_preflight(config, fix=True)
+            finally:
+                lab_module.ROOT = orig_root
+            # After --fix, the standard dirs should exist
+            self.assertTrue((Path(tmp) / "runs").is_dir())
+            self.assertTrue((Path(tmp) / "reports").is_dir())
+            self.assertTrue((Path(tmp) / "evidence").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

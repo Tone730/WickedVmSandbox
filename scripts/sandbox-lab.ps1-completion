@@ -33,7 +33,8 @@ $script:SandboxLabCommands = @(
     'screenshot', 'screenshot-timelapse', 'disk-compact', 'vm-group',
     'compare-runs', 'audit-search', 'audit-export', 'ioc-extract',
     'update', 'volatility', 'audit-stats', 'screenshot-diff',
-    'shell', 'guest-exec', 'guest-copy-to', 'guest-copy-from', 'bulk-run'
+    'shell', 'guest-exec', 'guest-copy-to', 'guest-copy-from', 'bulk-run',
+    'preflight'
 )
 
 $script:SandboxLabGlobalFlags = @(

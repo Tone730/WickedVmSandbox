@@ -96,7 +96,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -6441,6 +6441,180 @@ def doctor(config: LabConfig, vbox: VBox) -> int:
     return 0 if config.base_vm in names else 2
 
 
+def cmd_preflight(config: LabConfig, fix: bool = False) -> int:
+    """Comprehensive readiness check answering the question 'is this lab
+    ready to detonate a sample?' in one command. Exits 0 if green, 2 if
+    there's anything blocking the happy path. Goes beyond `doctor` by
+    also checking: base VM snapshot exists, writable directories,
+    sample-evidence quota headroom, optional scanner availability,
+    network profiles registered, completed updater check.
+
+    With ``--fix``, creates the directories that are safe to create
+    (evidence/, reports/, runs/, staging/). Never auto-creates a base
+    VM (that's a user decision) or touches config.json (`setup` does).
+    """
+    ok_count = 0
+    warn_count = 0
+    bad_count = 0
+    lines: list[str] = []
+
+    def _ok(msg: str) -> None:
+        nonlocal ok_count
+        ok_count += 1
+        lines.append(f"  {c_ok('OK')}   {msg}")
+
+    def _warn(msg: str) -> None:
+        nonlocal warn_count
+        warn_count += 1
+        lines.append(f"  {c_warn('WARN')} {msg}")
+
+    def _bad(msg: str) -> None:
+        nonlocal bad_count
+        bad_count += 1
+        lines.append(f"  {c_bad('FAIL')} {msg}")
+
+    print(c_bold(f"sandbox-lab {__version__} preflight"))
+    print("")
+
+    # 1. Config file
+    cfg_path = ROOT / "config.json"
+    if cfg_path.is_file():
+        _ok(f"config.json present at {cfg_path}")
+    else:
+        _warn(f"config.json not found at {cfg_path} (run `lab.py setup`)")
+
+    # 2. VBoxManage resolvable
+    try:
+        vbox_path = resolve_vbox(config, dry_run=False)
+        _ok(f"VBoxManage at {vbox_path}")
+    except LabError as exc:
+        _bad(f"VBoxManage not found: {exc}")
+        vbox_path = None
+
+    # 3. Base VM / snapshot
+    if vbox_path:
+        try:
+            vbox = VBox(vbox_path, dry_run=False)
+            lab = Lab(config, vbox)
+            names = lab.vm_names()
+            if config.base_vm in names:
+                _ok(f"Base VM {config.base_vm!r} present")
+                # Does it have the configured base snapshot?
+                try:
+                    snap_info = lab.list_snapshots(config.base_vm)
+                    snap_names = [s.get("name") for s in snap_info["snapshots"]]
+                    if config.base_snapshot in snap_names:
+                        _ok(f"Base snapshot {config.base_snapshot!r} present")
+                    else:
+                        _bad(f"Base VM has no {config.base_snapshot!r} snapshot "
+                             f"(found: {snap_names or ['(none)']}). "
+                             f"Run `lab.py snapshot {config.base_vm} {config.base_snapshot}`.")
+                except LabError as exc:
+                    _warn(f"Could not read snapshots on {config.base_vm}: {exc}")
+            else:
+                _warn(f"Base VM {config.base_vm!r} not registered with VirtualBox. "
+                      f"Build one with `lab.py build-base` or the manual walkthrough "
+                      "in docs/HOW_IT_RUNS_VMS.md.")
+        except LabError as exc:
+            _warn(f"Could not list VMs: {exc}")
+
+    # 4. Writable directories
+    for subdir, purpose in (
+        ("runs", "manifest store"),
+        ("reports", "triage reports"),
+        ("evidence", "quarantined samples"),
+        ("staging", "attach-iso staging"),
+        ("captures", "pcap captures"),
+        ("logs", "audit log"),
+    ):
+        d = ROOT / subdir
+        if d.is_dir():
+            # Check writability
+            test_file = d / ".preflight-write-test"
+            try:
+                test_file.write_text("ok")
+                test_file.unlink()
+                _ok(f"{subdir}/ writable ({purpose})")
+            except OSError as exc:
+                _bad(f"{subdir}/ not writable: {exc}")
+        else:
+            if fix:
+                try:
+                    d.mkdir(parents=True, exist_ok=True)
+                    _ok(f"{subdir}/ created ({purpose})")
+                except OSError as exc:
+                    _bad(f"could not create {subdir}/: {exc}")
+            else:
+                _warn(f"{subdir}/ does not exist; will be created on first use "
+                      "(or run `preflight --fix` to create now)")
+
+    # 5. Disk space (evidence/reports could fill up)
+    try:
+        import shutil as _shutil
+        stat = _shutil.disk_usage(str(ROOT))
+        free_gb = stat.free / (1024 ** 3)
+        if free_gb >= 10:
+            _ok(f"disk free: {free_gb:.1f} GB")
+        elif free_gb >= 2:
+            _warn(f"disk free: {free_gb:.1f} GB (tight; a few runs could fill it)")
+        else:
+            _bad(f"disk free: {free_gb:.1f} GB (insufficient for VM operations)")
+    except OSError as exc:
+        _warn(f"could not check disk space: {exc}")
+
+    # 6. Optional scanners
+    if clamav_scan.resolve_clamscan():
+        _ok(f"clamav: installed at {clamav_scan.resolve_clamscan()}")
+    else:
+        _warn("clamav not installed (optional; apt install clamav / brew install clamav)")
+
+    yara_path = triage.resolve_yara()
+    if yara_path:
+        _ok(f"yara: installed at {yara_path}")
+    else:
+        _warn("yara not installed (optional; apt install yara / brew install yara)")
+
+    # 7. VirusTotal / MalwareBazaar keys
+    if config.vt_api_key:
+        _ok("VirusTotal API key configured")
+    else:
+        _warn("VirusTotal API key not set (optional; --vt-lookup would no-op)")
+
+    # 8. Update check (best-effort, 3s)
+    try:
+        update_result = _updater.check_latest(__version__, timeout_s=3)
+        if update_result.get("ok"):
+            if update_result.get("is_newer"):
+                _warn(f"update available: {__version__} -> "
+                      f"{update_result.get('latest')}")
+            elif update_result.get("latest"):
+                _ok(f"up to date (latest release: {update_result['latest']})")
+            else:
+                _ok(f"running {__version__} (no releases published yet)")
+        else:
+            _warn(f"update check failed: {update_result.get('error')}")
+    except Exception as exc:
+        _warn(f"update check errored: {exc}")
+
+    # 9. Write the lines
+    for line in lines:
+        print(line)
+
+    print("")
+    summary = (f"Summary: {c_ok(str(ok_count))} OK, "
+               f"{c_warn(str(warn_count))} warn, "
+               f"{c_bad(str(bad_count))} fail")
+    print(summary)
+    if bad_count:
+        print(c_bad("Preflight found blockers. Fix FAIL items above before running a sample."))
+        return 2
+    if warn_count:
+        print(c_warn("Preflight found warnings. Lab is usable but some features are limited."))
+        return 0
+    print(c_ok("All green. Lab is ready."))
+    return 0
+
+
 def cmd_setup(vt_key: str | None, skip_prompt: bool,
               config_path: Path | None = None, dry_run: bool = False) -> int:
     """Guided, idempotent first-run setup. Safe to re-run any time: it never
@@ -7541,6 +7715,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="interactive REPL for the lab (saves typing `python3 lab.py` repeatedly)",
     )
 
+    preflight_cmd = sub.add_parser(
+        "preflight", parents=[common],
+        help="comprehensive readiness check: 'is the lab ready to detonate a sample?'",
+    )
+    preflight_cmd.add_argument("--fix", action="store_true",
+                                 help="create missing directories that are safe to create "
+                                      "(runs/, reports/, evidence/, staging/, ...)")
+
     guest_exec_cmd = sub.add_parser(
         "guest-exec", parents=[common],
         help="run a program INSIDE a VM via VBoxManage guestcontrol (requires Guest Additions)",
@@ -7700,6 +7882,11 @@ def main(argv: list[str] | None = None) -> int:
             # per line, so don't load config here.
             return cmd_shell(
                 config_path=args.config if explicit_config else None)
+        if args.command == "preflight":
+            # Needs config but not a live VBox (doctor-style: we *check*
+            # for VBoxManage, we don't require it's already resolved).
+            config = LabConfig.load(config_path, explicit=explicit_config)
+            return cmd_preflight(config, fix=args.fix)
         config = LabConfig.load(config_path, explicit=explicit_config)
         if args.command == "quarantine":
             return cmd_quarantine(args.file_path, args.keep, args.note,

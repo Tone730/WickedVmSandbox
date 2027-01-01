@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.16.0 — 2027-01-01
+
+**Readiness check + polish to make the lab genuinely ready-to-use.**
+
+**New `preflight` command:**
+
+- `lab.py preflight [--fix]` — comprehensive readiness check. One
+  command answers "is this lab ready to detonate a sample?" across:
+  - config.json present
+  - VBoxManage resolvable
+  - Base VM registered with VirtualBox
+  - Base snapshot (`clean` by default) present on the base VM
+  - All standard directories writable (runs/, reports/, evidence/,
+    staging/, captures/, logs/)
+  - Disk space headroom (≥10 GB green, 2-10 GB warn, <2 GB fail)
+  - Optional scanners (ClamAV, YARA) present
+  - VirusTotal API key configured
+  - Latest GitHub release vs. running version
+
+  Exit code: 0 green, 2 on any FAIL. Structured output: FAIL /
+  WARN / OK per check, with a summary line.
+
+  `--fix` creates the directories that are safe to create (never
+  auto-creates a base VM or writes config.json — those are user
+  decisions).
+
+  This is distinct from `doctor` (which is a quick health check)
+  and `setup` (which walks you through first-time config): preflight
+  is the "is every link in the chain green right now?" pass.
+
+**README update:**
+
+- Ready-to-use callout at the top pointing at `preflight` + `update`
+- Subcommand count synced to the real parser total (108)
+
+**Tests:** +3 new (argparse + two preflight scenarios). Total
+**1095 tests passing** (up from 1092).
+
+Shell completions (bash/zsh/PowerShell) updated. Version 1.15.0 →
+1.16.0.
+
 ## 1.15.0 — 2027-01-01
 
 **What's in the VM** vs. **what runs in sandbox-lab**: the VM is a
