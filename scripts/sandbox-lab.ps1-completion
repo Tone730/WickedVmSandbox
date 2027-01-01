@@ -32,7 +32,7 @@ $script:SandboxLabCommands = @(
     'repro', 'import', 'win11-preset', 'clone-full', 'hostonly', 'profile',
     'screenshot', 'screenshot-timelapse', 'disk-compact', 'vm-group',
     'compare-runs', 'audit-search', 'audit-export', 'ioc-extract',
-    'update', 'volatility'
+    'update', 'volatility', 'audit-stats', 'screenshot-diff'
 )
 
 $script:SandboxLabGlobalFlags = @(

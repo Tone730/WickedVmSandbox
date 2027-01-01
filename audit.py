@@ -250,6 +250,82 @@ class AuditLog:
                 count += 1
         return {"path": str(dest), "records": count}
 
+    def stats(self, action: str | None = None,
+              name: str | None = None,
+              since_utc: str | None = None,
+              until_utc: str | None = None) -> dict:
+        """Aggregate statistics from the audit log, with the same
+        filters as search/export. Returns:
+
+          {
+            "total": int,
+            "by_action": {"create": 42, "destroy": 41, ...},
+            "by_name": {"SL-demo": 17, ...},
+            "first_utc": str | None,
+            "last_utc": str | None,
+            "by_hour_utc": {"2027-01-01T08": 5, ...},
+            "rate_per_hour": float,  # total / hours_spanned, if >1 hour
+          }
+
+        Useful for 'what has this lab been doing this week?' questions
+        without trawling the raw log.
+        """
+        by_action: dict[str, int] = {}
+        by_name: dict[str, int] = {}
+        by_hour: dict[str, int] = {}
+        first_utc: str | None = None
+        last_utc: str | None = None
+        total = 0
+        for record in self.iter_all():
+            # Apply the same filters search/export use
+            if action is not None and record.get("action") != action:
+                continue
+            if name is not None and record.get("name") != name:
+                continue
+            ts = record.get("utc", "")
+            if since_utc is not None and ts < since_utc:
+                continue
+            if until_utc is not None and ts > until_utc:
+                continue
+            total += 1
+            act = record.get("action", "?")
+            if isinstance(act, str):
+                by_action[act] = by_action.get(act, 0) + 1
+            vm = record.get("name")
+            if isinstance(vm, str):
+                by_name[vm] = by_name.get(vm, 0) + 1
+            if isinstance(ts, str) and len(ts) >= 13:
+                hour = ts[:13]  # "YYYY-MM-DDTHH"
+                by_hour[hour] = by_hour.get(hour, 0) + 1
+            if isinstance(ts, str):
+                if first_utc is None or ts < first_utc:
+                    first_utc = ts
+                if last_utc is None or ts > last_utc:
+                    last_utc = ts
+        rate_per_hour = 0.0
+        if total > 0 and first_utc and last_utc and first_utc != last_utc:
+            # Approximate: use timestamp lexical span, which works for
+            # ISO 8601 only on the same-century range. For production
+            # we'd parse them, but the lexical ratio is close enough for
+            # "throughput rate" signalling.
+            try:
+                from datetime import datetime as _dt
+                a = _dt.fromisoformat(first_utc.replace("Z", "+00:00"))
+                b = _dt.fromisoformat(last_utc.replace("Z", "+00:00"))
+                hours = max(1 / 3600, (b - a).total_seconds() / 3600)
+                rate_per_hour = round(total / hours, 3)
+            except (ValueError, TypeError):
+                rate_per_hour = 0.0
+        return {
+            "total": total,
+            "by_action": by_action,
+            "by_name": by_name,
+            "by_hour_utc": by_hour,
+            "first_utc": first_utc,
+            "last_utc": last_utc,
+            "rate_per_hour": rate_per_hour,
+        }
+
     def export_csv(self, dest: Path,
                    action: str | None = None,
                    name: str | None = None,

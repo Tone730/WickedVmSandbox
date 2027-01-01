@@ -96,7 +96,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -7185,6 +7185,18 @@ def build_parser() -> argparse.ArgumentParser:
     audit_export_cmd.add_argument("--since", default=None)
     audit_export_cmd.add_argument("--until", default=None)
 
+    audit_stats_cmd = sub.add_parser(
+        "audit-stats", parents=[common],
+        help="aggregate stats from the audit log (top actions, top VMs, time distribution)",
+    )
+    audit_stats_cmd.add_argument("--action", default=None)
+    audit_stats_cmd.add_argument("--name", default=None)
+    audit_stats_cmd.add_argument("--since", default=None)
+    audit_stats_cmd.add_argument("--until", default=None)
+    audit_stats_cmd.add_argument("--json", action="store_true")
+    audit_stats_cmd.add_argument("--top", type=int, default=10,
+                                   help="show top-N actions/VMs (default 10)")
+
     ioc_extract_cmd = sub.add_parser(
         "ioc-extract", parents=[common],
         help="extract IOCs from a pcap and export as MISP/STIX/Suricata/flat list",
@@ -7211,6 +7223,23 @@ def build_parser() -> argparse.ArgumentParser:
                               help="GitHub repo to check")
     update_cmd.add_argument("--timeout", type=int, default=10,
                               help="network timeout in seconds (default 10)")
+    update_cmd.add_argument("--download", action="store_true",
+                              help="also download the platform-matching binary "
+                                   "to runs/updates/ (never overwrites the running exe)")
+    update_cmd.add_argument("--download-to", type=Path, default=None,
+                              help="download destination path (with --download). "
+                                   "Default: runs/updates/<asset-name>")
+
+    screenshot_diff_cmd = sub.add_parser(
+        "screenshot-diff", parents=[common],
+        help="pixel-diff two (or a sequence of) PNG screenshots -- "
+             "finds the biggest visible change in a timelapse",
+    )
+    screenshot_diff_cmd.add_argument("paths", nargs="+", type=Path,
+                                       help="2 paths for a single diff, 3+ for "
+                                            "sequential diff-each-pair (finds biggest change)")
+    screenshot_diff_cmd.add_argument("--json", action="store_true",
+                                       help="emit the full result as JSON")
 
     volatility_cmd = sub.add_parser(
         "volatility", parents=[common],
@@ -7577,15 +7606,116 @@ def main(argv: list[str] | None = None) -> int:
             result = _updater.check_latest(
                 __version__, owner=args.owner, repo=args.repo,
                 timeout_s=args.timeout)
+            download_result = None
+            if args.download and result.get("ok") and result.get("is_newer"):
+                asset = result.get("platform_asset")
+                if not asset:
+                    print(f"No binary asset matches platform "
+                          f"{result.get('platform')!r}; skipping download.",
+                          file=sys.stderr)
+                else:
+                    dest = args.download_to or (
+                        ROOT / "runs" / "updates" / asset["name"])
+                    print(f"Downloading {asset['name']} ({asset.get('size', 0)} "
+                          f"bytes) -> {dest} ...")
+                    download_result = _updater.download_asset(
+                        asset["download_url"], dest,
+                        timeout_s=max(args.timeout, 300))
+                    if download_result.get("ok"):
+                        print(f"Downloaded {download_result['bytes']} bytes "
+                              f"(sha256={download_result['sha256'][:16]}...)")
+                        print(f"Saved to: {download_result['dest']}")
+                        print("NOTE: this is NOT installed. Quit the running "
+                              "lab.py/exe, then replace it with the downloaded "
+                              "binary. We intentionally don't overwrite the "
+                              "running process (Windows blocks it anyway; macOS "
+                              "breaks the signature).")
+                    else:
+                        print(f"Download failed: {download_result.get('error')}",
+                              file=sys.stderr)
             if args.json:
-                print(json.dumps(result, indent=2, default=str))
+                out = dict(result)
+                if download_result is not None:
+                    out["download"] = download_result
+                print(json.dumps(out, indent=2, default=str))
             else:
                 print(_updater.format_check_result(result))
             # Exit codes: 0 up-to-date, 1 check failed, 10 update available
             if not result.get("ok"):
                 return 1
+            if args.download and download_result and not download_result.get("ok"):
+                return 1
             if result.get("is_newer"):
                 return 10
+            return 0
+        if args.command == "screenshot-diff":
+            import png_diff as _pd
+            if len(args.paths) < 2:
+                raise LabError("screenshot-diff needs at least 2 paths")
+            if len(args.paths) == 2:
+                result = _pd.diff(args.paths[0], args.paths[1])
+            else:
+                result = _pd.diff_sequence(args.paths)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if not result.get("ok"):
+                    print(f"ERROR: {result.get('error')}", file=sys.stderr)
+                    if result.get("identical_bytes"):
+                        print("(file-byte hashes were still identical)")
+                    return 2
+                if "steps" in result:
+                    for step in result["steps"]:
+                        if "error" in step:
+                            print(f"  {Path(step['from']).name} -> "
+                                  f"{Path(step['to']).name}: "
+                                  f"ERROR {step['error']}")
+                        else:
+                            bar = "#" * int(step["pct_different"])
+                            print(f"  {Path(step['from']).name} -> "
+                                  f"{Path(step['to']).name}: "
+                                  f"{step['pct_different']:>6.2f}% "
+                                  f"[{step['rating']:<10}] {bar}")
+                    if result.get("biggest_change_index") is not None:
+                        i = result["biggest_change_index"]
+                        print(f"\nBiggest change: step {i} -> "
+                              f"{i+1} ({result['biggest_change_pct']:.2f}%)")
+                else:
+                    if result.get("identical_bytes"):
+                        print("Identical (file-hash match).")
+                    else:
+                        print(f"{result['width']}x{result['height']}, "
+                              f"{result['pct_different']}% different "
+                              f"({result['rating']})")
+                        print(f"bytes_different={result['bytes_different']}, "
+                              f"bytes_total={result['bytes_total']}")
+            return 0
+        if args.command == "audit-stats":
+            log = audit_log()
+            stats = log.stats(
+                action=args.action, name=args.name,
+                since_utc=args.since, until_utc=args.until)
+            if args.json:
+                print(json.dumps(stats, indent=2, default=str))
+            else:
+                print(f"Total records: {stats['total']}")
+                if stats['total'] == 0:
+                    return 0
+                print(f"First: {stats['first_utc']}")
+                print(f"Last:  {stats['last_utc']}")
+                if stats.get('rate_per_hour'):
+                    print(f"Rate:  {stats['rate_per_hour']}/hour")
+                print(f"\nTop {args.top} actions:")
+                for action_name, count in sorted(
+                        stats['by_action'].items(),
+                        key=lambda x: (-x[1], x[0]))[:args.top]:
+                    print(f"  {action_name:<30} {count}")
+                if stats['by_name']:
+                    print(f"\nTop {args.top} VMs:")
+                    for vm_name, count in sorted(
+                            stats['by_name'].items(),
+                            key=lambda x: (-x[1], x[0]))[:args.top]:
+                        print(f"  {vm_name:<30} {count}")
             return 0
         if args.command == "volatility":
             # Thin wrapper over the `vol` / `volatility3` CLI. We don't

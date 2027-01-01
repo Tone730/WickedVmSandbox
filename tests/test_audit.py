@@ -168,6 +168,82 @@ class AuditSearchTests(unittest.TestCase):
             self.assertIn("new-current", actions)
 
 
+class AuditStatsTests(unittest.TestCase):
+    """Audit-log aggregation for `audit-stats`."""
+
+    def _populate(self, log):
+        records = [
+            {"utc": "2027-01-01T08:00:00+00:00", "action": "create", "name": "SL-a"},
+            {"utc": "2027-01-01T08:05:00+00:00", "action": "start", "name": "SL-a"},
+            {"utc": "2027-01-01T08:15:00+00:00", "action": "create", "name": "SL-b"},
+            {"utc": "2027-01-01T08:30:00+00:00", "action": "panic"},
+            {"utc": "2027-01-01T09:00:00+00:00", "action": "create", "name": "SL-c"},
+            {"utc": "2027-01-01T09:15:00+00:00", "action": "destroy", "name": "SL-a"},
+        ]
+        log.log_dir.mkdir(parents=True, exist_ok=True)
+        log.path.write_text(
+            "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
+            encoding="utf-8")
+
+    def test_total_and_by_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats()
+            self.assertEqual(stats["total"], 6)
+            self.assertEqual(stats["by_action"]["create"], 3)
+            self.assertEqual(stats["by_action"]["panic"], 1)
+
+    def test_by_name_skips_records_without_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats()
+            # panic had no name, so only 5 records contribute to by_name
+            self.assertEqual(sum(stats["by_name"].values()), 5)
+            self.assertEqual(stats["by_name"]["SL-a"], 3)
+
+    def test_first_last_utc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats()
+            self.assertEqual(stats["first_utc"], "2027-01-01T08:00:00+00:00")
+            self.assertEqual(stats["last_utc"], "2027-01-01T09:15:00+00:00")
+
+    def test_rate_per_hour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats()
+            # 6 records across 75 min = 4.8/hour
+            self.assertGreater(stats["rate_per_hour"], 4.0)
+            self.assertLess(stats["rate_per_hour"], 6.0)
+
+    def test_by_hour_buckets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats()
+            # 4 records in 08:xx hour, 2 in 09:xx
+            self.assertEqual(stats["by_hour_utc"]["2027-01-01T08"], 4)
+            self.assertEqual(stats["by_hour_utc"]["2027-01-01T09"], 2)
+
+    def test_filters_narrow_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            self._populate(log)
+            stats = log.stats(name="SL-a")
+            self.assertEqual(stats["total"], 3)
+
+    def test_empty_log_returns_zero_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = AuditLog(Path(tmp))
+            stats = log.stats()
+            self.assertEqual(stats["total"], 0)
+            self.assertIsNone(stats["first_utc"])
+
+
 class AuditExportTests(unittest.TestCase):
     def _populate(self, log):
         records = [

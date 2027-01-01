@@ -82,6 +82,8 @@ _sandbox_lab_commands() {
         'ioc-extract:extract IOCs from a pcap and export as MISP/STIX/Suricata/flat'
         'update:check GitHub for a newer sandbox-lab release (auto-update checker)'
         'volatility:run Volatility 3 plugins over a memdump we produced'
+        'audit-stats:aggregate stats from the audit log (top actions, top VMs, time distribution)'
+        'screenshot-diff:pixel-diff two (or a sequence of) PNG screenshots'
         'network-profiles:list network egress profiles and their risk'
         'capture-start:start a NIC packet capture (pcap)'
         'capture-stop:stop an active NIC capture'
