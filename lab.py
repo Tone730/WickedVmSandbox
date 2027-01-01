@@ -95,7 +95,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -2270,6 +2270,234 @@ class Lab:
             records.append(current)
         self._log("hostonly_list", count=len(records))
         return {"interfaces": records}
+
+    def screenshot(self, name: str, out: Path | None = None,
+                   display: int = 0) -> dict:
+        """Take a PNG screenshot of a running VM's framebuffer via
+        ``VBoxManage controlvm <vm> screenshotpng``. Major-missing
+        capability vs. any real malware-analysis sandbox -- visual
+        evidence (what the ransom note looked like, what fake dialog
+        popped up, what the installer did) is a core artifact for
+        incident reports and for confirming a run did what it was
+        supposed to.
+
+        VBoxManage's own error is clear enough when the VM isn't
+        running, so we don't pre-check state here: a callable path that
+        failure-fast on a stopped VM breaks `cmd_run`'s flow of taking
+        a best-effort screenshot during the detonation. ``display``
+        selects the screen for multi-monitor guests (0 = primary).
+        """
+        self.require_lab_vm(name)
+        if display < 0 or display > 63:
+            raise LabError(f"display must be 0-63, got {display}")
+        if out is None:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out = ROOT / "runs" / "screenshots" / f"{name}-{ts}.png"
+        out = Path(out)
+        if not self.vbox.dry_run:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        args = ["controlvm", name, "screenshotpng", str(out)]
+        if display != 0:
+            args.append(str(display))
+        self.vbox.run(*args)
+        self._log("screenshot", name=name, out=str(out), display=display)
+        return {"name": name, "out": str(out), "display": display}
+
+    def screenshot_timelapse(self, name: str, interval: float = 5.0,
+                             count: int = 12, out_dir: Path | None = None,
+                             display: int = 0) -> dict:
+        """Take a series of screenshots at a fixed interval -- for
+        example 12 shots at 5s apart = a 60s visual record of a
+        detonation. Each shot is named ``<vm>-NNNN.png`` so the
+        ordering is stable.
+
+        We don't pre-check VMState (see ``screenshot``); VBoxManage's
+        own error on a stopped VM is clear. The first failed shot will
+        still abort the rest because the underlying vbox.run raises on
+        non-zero exit.
+        """
+        self.require_lab_vm(name)
+        if not isinstance(interval, (int, float)) or interval < 0.5 \
+                or interval > 3600:
+            raise LabError(
+                f"interval must be 0.5-3600 seconds, got {interval}")
+        if count < 1 or count > 1000:
+            raise LabError(f"count must be 1-1000, got {count}")
+        if out_dir is None:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out_dir = ROOT / "runs" / "screenshots" / f"{name}-{ts}-timelapse"
+        out_dir = Path(out_dir)
+        if not self.vbox.dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        shots: list[str] = []
+        for i in range(count):
+            shot_path = out_dir / f"{name}-{i:04d}.png"
+            args = ["controlvm", name, "screenshotpng", str(shot_path)]
+            if display != 0:
+                args.append(str(display))
+            self.vbox.run(*args)
+            shots.append(str(shot_path))
+            if i < count - 1 and not self.vbox.dry_run:
+                time.sleep(interval)
+        self._log("screenshot_timelapse", name=name, count=count,
+                  interval=interval, out_dir=str(out_dir))
+        return {
+            "name": name,
+            "out_dir": str(out_dir),
+            "count": len(shots),
+            "interval": interval,
+            "shots": shots,
+        }
+
+    def disk_compact(self, name: str, port: int = 0, device: int = 0,
+                     controller: str = "SATA") -> dict:
+        """Reclaim unused space from a VM's sparse VDI via ``VBoxManage
+        modifymedium --compact``. A linked clone's disk grows as the
+        guest writes, but never shrinks on its own -- delete a big file
+        inside the guest and the VDI file on the host stays just as
+        big. For long-running base VMs or linked clones that have seen
+        multiple runs, compacting reclaims that space.
+
+        The VM must be stopped, and the guest's filesystem inside should
+        have been zero-filled of its free space beforehand for maximum
+        reclaim (``sdelete -z`` on Windows, ``zerofree`` on ext4) --
+        VirtualBox can only compact sparse-zero regions.
+
+        We look up the VM's disk path via ``showvminfo`` rather than
+        requiring the user to name it.
+        """
+        self.require_lab_vm(name)
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            if info.get("VMState") != "poweroff":
+                raise LabError(
+                    f"{name} is {info.get('VMState', 'unknown')}; compact "
+                    "needs a stopped VM (the disk is locked while running).")
+            slot = f"{controller}-{port}-{device}"
+            disk_path = info.get(slot) or info.get(f"{slot}-ImageUUID")
+            if not disk_path or disk_path == "none":
+                raise LabError(
+                    f"No disk found at {slot} for {name!r}. "
+                    "Use --controller/--port/--device to target a different slot.")
+        else:
+            disk_path = f"/VMs/{name}/{name}.vdi"
+        self.vbox.run("modifymedium", "disk", str(disk_path), "--compact")
+        self._log("disk_compact", name=name, disk=str(disk_path))
+        return {
+            "name": name,
+            "disk": str(disk_path),
+            "note": ("For best results, zero-fill the guest's free space "
+                     "before compacting (sdelete -z on Windows, zerofree "
+                     "on ext4). VirtualBox only reclaims sparse-zero regions."),
+        }
+
+    def vm_group_set(self, name: str, groups: list[str]) -> dict:
+        """Assign a VM to one or more groups via ``VBoxManage modifyvm
+        --groups``. Groups are VirtualBox's lightweight tagging
+        mechanism; they show in the VirtualBox Manager tree view and
+        in ``list groups``. Format: each group starts with ``/`` and
+        uses ``/`` as separator (``/cases/incident-42``).
+
+        Useful for organizing a lot of analysis VMs by case, by
+        analyst, by campaign, by time period -- anything a flat VM
+        list gets painful for past a couple of dozen.
+        """
+        self.require_lab_vm(name)
+        if not groups:
+            raise LabError("at least one group required (use vm_group_clear to unset)")
+        for g in groups:
+            if not g.startswith("/"):
+                raise LabError(
+                    f"group {g!r} must start with '/' (VirtualBox requirement)")
+            if any(c in g for c in (";", "|", "\n", "\x00")):
+                raise LabError(f"invalid group name: {g!r}")
+        # modifyvm --groups is comma-separated
+        self.vbox.run("modifyvm", name, "--groups", ",".join(groups))
+        self._log("vm_group_set", name=name, groups=groups)
+        return {"name": name, "groups": list(groups)}
+
+    def vm_group_clear(self, name: str) -> dict:
+        """Remove a VM from all groups -- sets --groups to the root
+        group ``/``."""
+        self.require_lab_vm(name)
+        self.vbox.run("modifyvm", name, "--groups", "/")
+        self._log("vm_group_clear", name=name)
+        return {"name": name, "cleared": True}
+
+    def vm_group_list(self) -> dict:
+        """Enumerate every group VirtualBox knows about via
+        ``VBoxManage list groups``. The output is one group per line,
+        double-quoted."""
+        output = self.vbox.run("list", "groups", check=False)
+        groups: list[str] = []
+        for line in output.splitlines():
+            line = line.strip()
+            if line.startswith('"') and line.endswith('"'):
+                groups.append(line[1:-1])
+            elif line:
+                groups.append(line)
+        self._log("vm_group_list", count=len(groups))
+        return {"groups": groups}
+
+    def compare_runs(self, run_a: str, run_b: str) -> dict:
+        """Diff two run manifests (``runs/<name>.json``) and report
+        what changed between them. Useful when the same sample was
+        detonated twice to compare before/after of a config change,
+        or to compare a baseline run against a suspected re-detonation.
+
+        Compares the same keys each manifest carries: base_vm,
+        base_snapshot, network, network_profile, cpus, memory_mb,
+        purpose, data_channels. Reports shared-equal fields, changed
+        fields (with old/new values), and fields only in one side.
+
+        Pure Python (json + file read); no VBoxManage involved.
+        """
+        path_a = ROOT / "runs" / f"{run_a}.json"
+        path_b = ROOT / "runs" / f"{run_b}.json"
+        if not path_a.is_file():
+            raise LabError(f"manifest not found: {path_a}")
+        if not path_b.is_file():
+            raise LabError(f"manifest not found: {path_b}")
+        try:
+            data_a = json.loads(path_a.read_text(encoding="utf-8"))
+            data_b = json.loads(path_b.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise LabError(
+                f"one of the manifests is not valid JSON: {exc}") from None
+        if not isinstance(data_a, dict) or not isinstance(data_b, dict):
+            raise LabError("manifests are not JSON objects")
+        all_keys = set(data_a) | set(data_b)
+        equal: list[str] = []
+        changed: list[dict] = []
+        only_a: list[str] = []
+        only_b: list[str] = []
+        for key in sorted(all_keys):
+            in_a = key in data_a
+            in_b = key in data_b
+            if in_a and not in_b:
+                only_a.append(key)
+            elif in_b and not in_a:
+                only_b.append(key)
+            elif data_a[key] == data_b[key]:
+                equal.append(key)
+            else:
+                changed.append({
+                    "key": key,
+                    "a": data_a[key],
+                    "b": data_b[key],
+                })
+        self._log("compare_runs", run_a=run_a, run_b=run_b,
+                  changed=len(changed))
+        return {
+            "run_a": run_a,
+            "run_b": run_b,
+            "equal": equal,
+            "changed": changed,
+            "only_in_a": only_a,
+            "only_in_b": only_b,
+            "identical": not changed and not only_a and not only_b,
+        }
 
     def verify_ova(self, path: Path) -> dict:
         """Verify an OVA produced by ``export_ova`` against its SHA-256
@@ -6161,6 +6389,64 @@ def build_parser() -> argparse.ArgumentParser:
         help="list VirtualBox OS type strings that `build-base --os-type` accepts",
     )
 
+    screenshot_cmd = sub.add_parser(
+        "screenshot", parents=[common],
+        help="take a PNG screenshot of a running VM (VBoxManage controlvm screenshotpng)",
+    )
+    screenshot_cmd.add_argument("name")
+    screenshot_cmd.add_argument("--out", type=Path, default=None,
+                                  help="output .png path; default: runs/screenshots/<name>-<ts>.png")
+    screenshot_cmd.add_argument("--display", type=int, default=0,
+                                  help="display index for multi-monitor guests (default 0)")
+
+    timelapse_cmd = sub.add_parser(
+        "screenshot-timelapse", parents=[common],
+        help="take N screenshots at fixed intervals -- visual record of a detonation",
+    )
+    timelapse_cmd.add_argument("name")
+    timelapse_cmd.add_argument("--interval", type=float, default=5.0,
+                                help="seconds between screenshots (default 5, min 0.5, max 3600)")
+    timelapse_cmd.add_argument("--count", type=int, default=12,
+                                help="number of screenshots (default 12, max 1000)")
+    timelapse_cmd.add_argument("--out-dir", type=Path, default=None,
+                                help="output directory; default: runs/screenshots/<name>-<ts>-timelapse/")
+    timelapse_cmd.add_argument("--display", type=int, default=0)
+
+    disk_compact_cmd = sub.add_parser(
+        "disk-compact", parents=[common],
+        help="reclaim unused space from a VM's sparse VDI (VBoxManage modifymedium --compact)",
+    )
+    disk_compact_cmd.add_argument("name")
+    disk_compact_cmd.add_argument("--controller", default="SATA",
+                                    help="storage controller name (default: SATA)")
+    disk_compact_cmd.add_argument("--port", type=int, default=0)
+    disk_compact_cmd.add_argument("--device", type=int, default=0)
+
+    vm_group_cmd = sub.add_parser(
+        "vm-group", parents=[common],
+        help="organize VMs into logical groups (VBoxManage modifyvm --groups)",
+    )
+    vm_group_cmd.add_argument("action", choices=["set", "clear", "list"])
+    vm_group_cmd.add_argument("name", nargs="?", default=None,
+                               help="VM name (required for set/clear)")
+    vm_group_cmd.add_argument("--group", action="append", default=[],
+                               dest="group",
+                               help="group path (e.g. /cases/inc-42); "
+                                    "repeat for multiple groups")
+    vm_group_cmd.add_argument("--json", action="store_true",
+                               help="list: emit JSON")
+
+    compare_runs_cmd = sub.add_parser(
+        "compare-runs", parents=[common],
+        help="diff two run manifests (useful for before/after analysis)",
+    )
+    compare_runs_cmd.add_argument("run_a", metavar="run-a",
+                                    help="first VM/run name (looks up runs/<name>.json)")
+    compare_runs_cmd.add_argument("run_b", metavar="run-b",
+                                    help="second VM/run name")
+    compare_runs_cmd.add_argument("--json", action="store_true",
+                                    help="emit the full diff as JSON")
+
     profile_cmd = sub.add_parser(
         "profile", parents=[common],
         help="named argument presets for repeated `create`/`run`/`check` invocations",
@@ -6924,6 +7210,28 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_canary(config, dry_run=args.dry_run)
         if args.command == "evidence-status":
             return cmd_evidence_status(config)
+        if args.command == "compare-runs":
+            # Pure Python: reads two JSON files from runs/. No VBoxManage.
+            lab = Lab(config, VBox("VBoxManage", dry_run=True))
+            result = lab.compare_runs(args.run_a, args.run_b)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if result["identical"]:
+                    print(f"{result['run_a']} and {result['run_b']} are identical.")
+                    return 0
+                if result["changed"]:
+                    print(f"Changed ({len(result['changed'])}):")
+                    for entry in result["changed"]:
+                        print(f"  {entry['key']}: {entry['a']!r} -> {entry['b']!r}")
+                if result["only_in_a"]:
+                    print(f"Only in {result['run_a']}: "
+                          f"{', '.join(result['only_in_a'])}")
+                if result["only_in_b"]:
+                    print(f"Only in {result['run_b']}: "
+                          f"{', '.join(result['only_in_b'])}")
+                print(f"Equal: {len(result['equal'])} field(s)")
+            return 0
         if args.command == "profile":
             # Profiles are a pure-Python JSON store; no VBoxManage needed.
             # `use` is special: it resolves saved args and re-enters main()
@@ -7250,6 +7558,45 @@ def main(argv: list[str] | None = None) -> int:
             for entry in result["ostypes"]:
                 bits = " (64-bit)" if entry["64bit"] else " (32-bit)"
                 print(f"{entry['id']:<24} {entry['description']}{bits}")
+        elif args.command == "screenshot":
+            result = lab.screenshot(args.name, out=args.out,
+                                    display=args.display)
+            print(f"Screenshot of {result['name']} saved: {result['out']}")
+        elif args.command == "screenshot-timelapse":
+            result = lab.screenshot_timelapse(
+                args.name, interval=args.interval, count=args.count,
+                out_dir=args.out_dir, display=args.display)
+            print(f"Timelapse of {result['name']}: {result['count']} shots "
+                  f"@ {result['interval']}s -> {result['out_dir']}")
+        elif args.command == "disk-compact":
+            result = lab.disk_compact(args.name,
+                                      port=args.port, device=args.device,
+                                      controller=args.controller)
+            print(f"Compacted {result['disk']}")
+            print(result["note"])
+        elif args.command == "vm-group":
+            if args.action == "set":
+                if not args.name:
+                    raise LabError("`vm-group set` requires a VM name")
+                if not args.group:
+                    raise LabError("`vm-group set` requires at least one --group")
+                result = lab.vm_group_set(args.name, args.group)
+                print(f"{result['name']} assigned to groups: "
+                      f"{', '.join(result['groups'])}")
+            elif args.action == "clear":
+                if not args.name:
+                    raise LabError("`vm-group clear` requires a VM name")
+                result = lab.vm_group_clear(args.name)
+                print(f"{result['name']} removed from all groups")
+            else:  # list
+                result = lab.vm_group_list()
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                elif not result["groups"]:
+                    print("(no groups defined)")
+                else:
+                    for g in result["groups"]:
+                        print(g)
         elif args.command == "import":
             result = lab.import_ova(args.path, name=args.name,
                                     dry_run=args.dry_run_import)

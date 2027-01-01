@@ -29,7 +29,9 @@ $script:SandboxLabCommands = @(
     'disk-throttle-clear', 'snapshot-delete', 'snapshot-rename', 'vm-extra',
     'tpm', 'secure-boot', 'snapshot-tree', 'attach-empty-dvd',
     'nat-network', 'dhcp-server',
-    'repro', 'import', 'win11-preset', 'clone-full', 'hostonly', 'profile'
+    'repro', 'import', 'win11-preset', 'clone-full', 'hostonly', 'profile',
+    'screenshot', 'screenshot-timelapse', 'disk-compact', 'vm-group',
+    'compare-runs'
 )
 
 $script:SandboxLabGlobalFlags = @(

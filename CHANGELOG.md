@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.11.0 — 2027-01-01
+
+Five more capabilities, guided by what real malware-analysis sandboxes
+(CAPEv2, Cuckoo) expose but sandbox-lab didn't. Headline: **screenshot
+capture** — a huge gap vs. any real analysis sandbox, where visual
+evidence of the detonation (ransom note, fake installer, dialog
+sequence) is a core artifact.
+
+**Visual evidence:**
+
+- `lab.py screenshot <vm> [--out PATH] [--display N]` — take a PNG
+  screenshot of a running VM's framebuffer via `VBoxManage controlvm
+  <vm> screenshotpng`. Huge missing capability vs. other analysis
+  tools.
+- `lab.py screenshot-timelapse <vm> [--interval N] [--count M]
+  [--out-dir DIR]` — take a series of screenshots at a fixed interval
+  (default: 12 shots × 5s = 60s visual record). Names are stable-
+  ordered (`<vm>-0000.png`, `<vm>-0001.png`, ...) so external tools
+  can turn them into an MP4 or compare frame-to-frame.
+
+**Resource reclaim:**
+
+- `lab.py disk-compact <vm> [--controller X --port N --device M]` —
+  reclaim unused space from a sparse VDI via `VBoxManage modifymedium
+  --compact`. VM must be stopped; for best results zero-fill the
+  guest's free space first (`sdelete -z` on Windows, `zerofree` on
+  ext4) because VirtualBox only reclaims sparse-zero regions.
+
+**Organization:**
+
+- `lab.py vm-group set/clear/list <vm> [--group PATH ...]` — assign
+  VMs to logical groups via `modifyvm --groups`. Groups show in the
+  VirtualBox Manager tree view. Useful once a flat VM list gets
+  painful — organize by case (`/cases/inc-42`), by analyst
+  (`/analyst/jane`), by campaign, by time period.
+
+**Comparative analysis:**
+
+- `lab.py compare-runs <run-a> <run-b> [--json]` — diff two run
+  manifests (`runs/<name>.json`). Reports equal/changed/only-in-one
+  fields. Useful for before/after comparisons after a config change,
+  or for confirming a re-detonation used the same platform as the
+  original.
+
+**Also:**
+
+- Relaxed `screenshot`'s pre-check: don't duplicate what VBoxManage's
+  own error reports, and keep the method safe for `cmd_run`'s
+  best-effort flow. The method shadowed an existing one with a
+  different signature; now they're unified.
+
+**Tests:** +28 new (21 functional + 7 argparse). Total **1002 tests
+passing** (up from 974).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+90 → 95. Version 1.10.0 → 1.11.0.
+
 ## 1.10.0 — 2027-01-01
 
 Two new novel capabilities rather than more VBoxManage wrappers:
