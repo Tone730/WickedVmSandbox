@@ -1461,6 +1461,308 @@ class MetricsTests(unittest.TestCase):
             lab.metrics_query("SomePersonalVM")
 
 
+class DiskPeekTests(unittest.TestCase):
+    """VBoxManage mediumio --read-bytes wrapper for dead-disk forensics."""
+
+    def _lab(self, disk="/vms/SL-demo.vdi", hex_output="4d 5a 90 00"):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'SATA-0-0="{disk}"\nVMState="poweroff"\n'
+                if args[0] == "mediumio":
+                    return hex_output
+                return ""
+
+        return Lab(LabConfig(), RecordingVBox("VBoxManage")), calls
+
+    def test_rejects_negative_offset(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.disk_peek("SL-demo", offset=-1, length=512)
+
+    def test_rejects_zero_or_negative_length(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.disk_peek("SL-demo", offset=0, length=0)
+
+    def test_rejects_oversize_read(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError) as ctx:
+            lab.disk_peek("SL-demo", offset=0, length=17 * 1024 * 1024)
+        self.assertIn("safety cap", str(ctx.exception))
+
+    def test_locates_primary_disk_via_showvminfo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab, calls = self._lab()
+            lab_module.ROOT = Path(tmp)
+            try:
+                result = lab.disk_peek("SL-demo", offset=0, length=4)
+            finally:
+                lab_module.ROOT = Path("/tmp")
+            # Path("/vms/SL-demo.vdi") stringifies differently on
+            # POSIX vs Windows (separators); check against the OS form.
+            expected_disk = str(Path("/vms/SL-demo.vdi"))
+            self.assertEqual(result["disk"], expected_disk)
+            mediumio = next(c for c in calls if c[0] == "mediumio")
+            self.assertIn(expected_disk, mediumio)
+
+    def test_decodes_hex_output_to_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab, _ = self._lab(hex_output="4d 5a 90 00")
+            out = Path(tmp) / "mbr.bin"
+            lab.disk_peek("SL-demo", offset=0, length=4, out=out)
+            self.assertEqual(out.read_bytes(), b"\x4d\x5a\x90\x00")
+
+    def test_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.disk_peek("PersonalVM", offset=0, length=16)
+
+    def test_explicit_disk_skips_showvminfo_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab, calls = self._lab()
+            explicit = Path("/explicit/path.vdi")
+            lab.disk_peek("SL-demo", offset=0, length=4,
+                          out=Path(tmp) / "out.bin",
+                          disk_path=explicit)
+            # mediumio call used the explicit disk; compare by OS-native
+            # stringification so Windows backslashes match.
+            mediumio = next(c for c in calls if c[0] == "mediumio")
+            self.assertIn(str(explicit), mediumio)
+
+
+class ThrottleTests(unittest.TestCase):
+    """VBoxManage bandwidthctl wrapper."""
+
+    def _lab(self):
+        calls = []
+
+        class RecordingVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                return ""
+
+        return Lab(LabConfig(), RecordingVBox("VBoxManage")), calls
+
+    def test_throttle_creates_group_and_attaches_nic(self):
+        lab, calls = self._lab()
+        result = lab.throttle("SL-demo", down_kbps=256, up_kbps=256)
+        # add + set + modifyvm attach
+        verbs = [(c[0], c[-2] if len(c) > 1 else None) for c in calls]
+        self.assertTrue(any(c[0] == "bandwidthctl" and "add" in c for c in calls))
+        self.assertTrue(any(c[0] == "bandwidthctl" and "set" in c for c in calls))
+        self.assertTrue(any(c[0] == "modifyvm" and "--nicbandwidthgroup1" in c for c in calls))
+        self.assertEqual(result["cap_kbps"], 256)
+
+    def test_throttle_takes_smaller_of_down_and_up(self):
+        lab, _ = self._lab()
+        result = lab.throttle("SL-demo", down_kbps=1024, up_kbps=256)
+        self.assertEqual(result["cap_kbps"], 256)
+
+    def test_throttle_needs_at_least_one_direction(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.throttle("SL-demo", down_kbps=0, up_kbps=0)
+        with self.assertRaises(LabError):
+            lab.throttle("SL-demo", down_kbps=None, up_kbps=None)
+
+    def test_throttle_rejects_oversize(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.throttle("SL-demo", down_kbps=11_000_000, up_kbps=11_000_000)
+
+    def test_throttle_clear_detaches_then_removes(self):
+        lab, calls = self._lab()
+        lab.throttle_clear("SL-demo")
+        verbs = [c[0] for c in calls]
+        # detach first, then remove -- VBoxManage refuses to remove in-use groups
+        self.assertLess(verbs.index("modifyvm"), verbs.index("bandwidthctl"))
+
+    def test_throttle_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.throttle("PersonalVM", down_kbps=256, up_kbps=256)
+
+
+class GuestInfoTests(unittest.TestCase):
+    """VBoxManage guestproperty enumerate parser."""
+
+    def _lab(self, output):
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                return output
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage"))
+
+    def test_parses_standard_guest_properties(self):
+        output = (
+            "Name: /VirtualBox/GuestInfo/Net/0/V4/IP, value: 10.0.2.15, "
+            "timestamp: 1640000000000000000, flags: \n"
+            "Name: /VirtualBox/GuestInfo/OS/Product, value: Windows 11, "
+            "timestamp: 1640000000000000000, flags: \n"
+            "Name: /VirtualBox/GuestAdd/Version, value: 7.0.14, "
+            "timestamp: 1640000000000000000, flags: \n"
+        )
+        lab = self._lab(output)
+        result = lab.guest_info("SL-demo")
+        self.assertEqual(result["properties"]["/VirtualBox/GuestInfo/Net/0/V4/IP"], "10.0.2.15")
+        self.assertEqual(result["properties"]["/VirtualBox/GuestInfo/OS/Product"], "Windows 11")
+        self.assertEqual(result["properties"]["/VirtualBox/GuestAdd/Version"], "7.0.14")
+
+    def test_skips_malformed_lines(self):
+        output = (
+            "Name: /good, value: yes, timestamp: 1, flags: \n"
+            "something weird\n"
+            "Name: /VirtualBox/x, value: ok, timestamp: 2, flags: \n"
+        )
+        lab = self._lab(output)
+        result = lab.guest_info("SL-demo")
+        self.assertIn("/good", result["properties"])
+        self.assertIn("/VirtualBox/x", result["properties"])
+
+    def test_empty_output_returns_empty_properties(self):
+        lab = self._lab("")
+        result = lab.guest_info("SL-demo")
+        self.assertEqual(result["properties"], {})
+
+    def test_rejects_non_lab_vm(self):
+        lab = self._lab("")
+        with self.assertRaises(LabError):
+            lab.guest_info("PersonalVM")
+
+
+class CpuProfileTests(unittest.TestCase):
+    """VBoxManage modifyvm --cpu-profile wrapper."""
+
+    def _lab(self, state="poweroff"):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "showvminfo":
+                    return f'VMState="{state}"\n'
+                return ""
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage")), calls
+
+    def test_sets_cpu_profile_when_powered_off(self):
+        lab, calls = self._lab(state="poweroff")
+        result = lab.cpu_profile("SL-demo", "Intel Core i7-6700K")
+        modify = next(c for c in calls if c[0] == "modifyvm")
+        self.assertIn("--cpu-profile", modify)
+        self.assertIn("Intel Core i7-6700K", modify)
+        self.assertEqual(result["profile"], "Intel Core i7-6700K")
+
+    def test_refuses_running_vm(self):
+        lab, _ = self._lab(state="running")
+        with self.assertRaises(LabError) as ctx:
+            lab.cpu_profile("SL-demo", "host")
+        self.assertIn("running", str(ctx.exception))
+        self.assertIn("stop it first", str(ctx.exception))
+
+    def test_rejects_non_lab_vm(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.cpu_profile("PersonalVM", "host")
+
+    def test_rejects_invalid_profile_characters(self):
+        lab, _ = self._lab()
+        with self.assertRaises(LabError):
+            lab.cpu_profile("SL-demo", "host\nrm -rf /")
+
+
+class ListSnapshotsTests(unittest.TestCase):
+    """VBoxManage snapshot list --machinereadable parser."""
+
+    def _lab(self, output):
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                return output
+
+        return Lab(LabConfig(), FakeVBox("VBoxManage"))
+
+    def test_parses_multi_snapshot_output_with_current(self):
+        output = (
+            'SnapshotName="clean"\n'
+            'SnapshotUUID="aaaa-1111"\n'
+            'SnapshotName-1="pre-payload"\n'
+            'SnapshotUUID-1="bbbb-2222"\n'
+            'SnapshotDescription-1="right before detonation"\n'
+            'CurrentSnapshotName="pre-payload"\n'
+            'CurrentSnapshotUUID="bbbb-2222"\n'
+        )
+        lab = self._lab(output)
+        result = lab.list_snapshots("SL-demo")
+        self.assertEqual(len(result["snapshots"]), 2)
+        self.assertEqual(result["snapshots"][0]["name"], "clean")
+        self.assertEqual(result["snapshots"][1]["name"], "pre-payload")
+        self.assertEqual(result["snapshots"][1]["description"], "right before detonation")
+        self.assertFalse(result["snapshots"][0]["current"])
+        self.assertTrue(result["snapshots"][1]["current"])
+        self.assertEqual(result["current_uuid"], "bbbb-2222")
+
+    def test_empty_snapshot_list(self):
+        lab = self._lab("")
+        result = lab.list_snapshots("SL-demo")
+        self.assertEqual(result["snapshots"], [])
+        self.assertIsNone(result["current_uuid"])
+
+    def test_single_snapshot(self):
+        output = (
+            'SnapshotName="clean"\n'
+            'SnapshotUUID="aaaa-1111"\n'
+            'CurrentSnapshotUUID="aaaa-1111"\n'
+        )
+        lab = self._lab(output)
+        result = lab.list_snapshots("SL-demo")
+        self.assertEqual(len(result["snapshots"]), 1)
+        self.assertTrue(result["snapshots"][0]["current"])
+
+    def test_rejects_non_lab_vm(self):
+        lab = self._lab("")
+        with self.assertRaises(LabError):
+            lab.list_snapshots("PersonalVM")
+
+
+class HostInfoTests(unittest.TestCase):
+    """VBoxManage list hostinfo/hostonlyifs/dhcpservers/... aggregator."""
+
+    def test_collects_all_sections(self):
+        calls = []
+
+        class FakeVBox(VBox):
+            def run(self, *args, check=True):
+                calls.append(list(args))
+                if args[0] == "list":
+                    return f"fake output for {args[1]}\n"
+                return ""
+
+        lab = Lab(LabConfig(), FakeVBox("VBoxManage"))
+        result = lab.host_info()
+        expected = {"hostinfo", "hostonlyifs", "bridgedifs",
+                    "dhcpservers", "natnets", "intnets"}
+        self.assertEqual(set(result["sections"]), expected)
+        for name, text in result["sections"].items():
+            self.assertIn(name, text)
+
+    def test_section_failure_does_not_abort_others(self):
+        class FlakyVBox(VBox):
+            def run(self, *args, check=True):
+                if args[:2] == ("list", "dhcpservers"):
+                    raise LabError("dhcpservers lookup failed")
+                return "ok\n"
+
+        lab = Lab(LabConfig(), FlakyVBox("VBoxManage"))
+        result = lab.host_info()
+        # dhcpservers came back empty but the rest still populated
+        self.assertEqual(result["sections"]["dhcpservers"], "")
+        self.assertIn("hostinfo", result["sections"])
+
+
 class NewSubcommandArgparseTests(unittest.TestCase):
     """The new subcommands are wired into the argparse tree."""
 
@@ -1521,6 +1823,50 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.command, "metrics")
         self.assertEqual(args.action, "query")
         self.assertEqual(args.metric_list, "CPU/Load/User,Net/Rate/Rx")
+
+    def test_disk_peek_parses(self):
+        args = self.parser.parse_args([
+            "disk-peek", "SL-demo",
+            "--offset", "0x1be", "--length", "64",
+            "--out", "/tmp/out.bin",
+        ])
+        self.assertEqual(args.command, "disk-peek")
+        self.assertEqual(args.offset, 0x1be)
+        self.assertEqual(args.length, 64)
+
+    def test_throttle_parses(self):
+        args = self.parser.parse_args([
+            "throttle", "SL-demo", "--down", "512", "--up", "128",
+        ])
+        self.assertEqual(args.command, "throttle")
+        self.assertEqual(args.down, 512)
+        self.assertEqual(args.up, 128)
+
+    def test_throttle_clear_parses(self):
+        args = self.parser.parse_args(["throttle-clear", "SL-demo"])
+        self.assertEqual(args.command, "throttle-clear")
+        self.assertEqual(args.name, "SL-demo")
+
+    def test_guest_info_parses(self):
+        args = self.parser.parse_args(["guest-info", "SL-demo", "--json"])
+        self.assertEqual(args.command, "guest-info")
+        self.assertTrue(args.json)
+
+    def test_cpu_profile_parses(self):
+        args = self.parser.parse_args([
+            "cpu-profile", "SL-demo", "Intel Core i7-6700K",
+        ])
+        self.assertEqual(args.command, "cpu-profile")
+        self.assertEqual(args.profile, "Intel Core i7-6700K")
+
+    def test_list_snapshots_parses(self):
+        args = self.parser.parse_args(["list-snapshots", "SL-demo", "--json"])
+        self.assertEqual(args.command, "list-snapshots")
+        self.assertTrue(args.json)
+
+    def test_host_info_parses(self):
+        args = self.parser.parse_args(["host-info"])
+        self.assertEqual(args.command, "host-info")
 
 
 if __name__ == "__main__":

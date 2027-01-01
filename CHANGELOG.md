@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.5.0 — 2027-01-01
+
+Six more `VBoxManage` capabilities wrapped, covering dead-disk
+forensics, network throttling, guest state inspection, CPU cloaking,
+structured snapshot enumeration and host diagnostics.
+
+**New subcommands:**
+
+- `lab.py disk-peek <vm> --offset <o> --length <n>` — dead-disk
+  forensics via `VBoxManage mediumio --read-bytes`. Reads bytes
+  straight out of a stopped VM's VDI without booting the guest OS
+  — the hypervisor walks the disk format itself, so no live-FS
+  locking and no chance of malware noticing. Bounded to 16 MiB
+  per call (forensics reads are usually small — sector, page or
+  header — and a larger range is a bug smell). Auto-locates the
+  VM's primary disk via `showvminfo --machinereadable` or takes
+  `--disk` explicitly.
+- `lab.py throttle <vm> --down <kbps> --up <kbps>` /
+  `throttle-clear <vm>` — cap VM NIC bandwidth via
+  `VBoxManage bandwidthctl`. Tests how malware behaves on slow
+  or flaky links (retry logic, timeouts, partial downloads).
+  VirtualBox bandwidth groups cap total throughput through the
+  group, not per-direction — we take the smaller of the two and
+  note it.
+- `lab.py guest-info <vm>` — read everything VirtualBox Guest
+  Additions has published for a VM (IP, OS/kernel, Additions
+  version, login state, screen resolution) via `VBoxManage
+  guestproperty enumerate`, WITHOUT entering the guest or running
+  anything in it. Respects the isolation model; values are
+  guest-reported claims, not ground truth (malware can lie to its
+  host).
+- `lab.py cpu-profile <vm> <profile>` — set the CPU model the VM
+  reports to the guest via `VBoxManage modifyvm --cpu-profile`.
+  "host" passes through the real host CPU, or name a retail SKU
+  like "Intel Core i7-6700K". Useful for testing how malware
+  responds to CPUID signatures — some families refuse to run or
+  change behavior when they see a hypervisor-flavored CPU name
+  rather than a real retail SKU.
+- `lab.py list-snapshots <vm>` — structured snapshot enumeration
+  via `VBoxManage snapshot list --machinereadable`, parsed into
+  `{name, uuid, description, current}` records. The human-format
+  snapshot tree is miserable to parse; the machine-readable form
+  gives us clean fields.
+- `lab.py host-info` — one-shot diagnostic dump combining `list
+  hostinfo, hostonlyifs, bridgedifs, dhcpservers, natnets, intnets`.
+  Useful for troubleshooting "why can my VM see the internet when
+  it should be on an isolated intnet" style problems (usual answer:
+  stale DHCP server bound to the intnet name).
+
+**Tests:** +34 new tests (happy paths, refusal paths, parser edge
+cases, argparse wiring). Total **811 tests passing** (up from 777).
+
+**Shell completions** (bash/zsh/PowerShell) updated. Subcommand count
+60 → 66. Version 1.4.0 → 1.5.0.
+
 ## 1.4.0 — 2027-01-01
 
 Picks up four more `VBoxManage` capabilities we hadn't wrapped yet,

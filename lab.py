@@ -94,7 +94,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -1976,6 +1976,273 @@ class Lab:
             output = self.vbox.run("metrics", "query", name, metrics)
         self._log("metrics_query", name=name, metrics=metrics)
         return {"name": name, "metrics": metrics, "output": output}
+
+    def disk_peek(self, name: str, offset: int, length: int,
+                  out: Path | None = None,
+                  disk_path: Path | None = None) -> dict:
+        """Dead-disk forensics: read bytes straight out of a VM's virtual
+        disk WITHOUT booting or touching the guest OS, via VBoxManage's
+        ``mediumio --read-bytes``. The hypervisor walks the VDI format
+        itself, which means no guest filesystem driver, no live
+        filesystem locking, and no chance of the malware noticing.
+
+        The classic use case: a VM ran, you panic()'d it, now you want
+        to pull the MBR, NTFS $MFT, registry hives, dropped payloads,
+        etc. from its disk as-of the moment power was cut. Normally
+        that would need an offline forensics tool (sleuthkit, autopsy,
+        Volatility's imagecopy); this is the VirtualBox-native path.
+
+        Safety: bounded to 16 MiB max per call (forensics reads are
+        usually a sector, a page, or a header -- larger ranges are a
+        red flag for a bug or a typo), and offset/length are validated
+        as non-negative. If ``disk_path`` is not given we locate the VM's
+        primary disk via ``showvminfo --machinereadable``.
+        """
+        self.require_lab_vm(name)
+        if offset < 0:
+            raise LabError(f"offset must be >= 0, got {offset}")
+        if length < 1:
+            raise LabError(f"length must be >= 1, got {length}")
+        MAX_READ = 16 * 1024 * 1024  # 16 MiB
+        if length > MAX_READ:
+            raise LabError(
+                f"length {length} exceeds the {MAX_READ}-byte safety cap. "
+                "Forensics reads are usually small; if you really need a "
+                "bulk image, use `VBoxManage clonemedium` instead.")
+        if disk_path is None and not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            # SATA-0-0 is our standard attach point; check both the SATA
+            # naming VirtualBox uses and the older IDE one, in that order.
+            candidates = [
+                info.get("SATA-0-0"),
+                info.get("SATA-ImageUUID-0-0"),
+                info.get("IDE-0-0"),
+            ]
+            disk_path = next((Path(c) for c in candidates if c and c != "none"), None)
+            if disk_path is None:
+                raise LabError(
+                    f"Could not locate a primary disk for {name!r}. Pass "
+                    "--disk explicitly.")
+        if out is None:
+            ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out = ROOT / "runs" / "diskpeek" / f"{name}-{offset:#x}-{length}.{ts}.bin"
+        out = Path(out)
+        if not self.vbox.dry_run:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        # mediumio opens the disk read-only by default; --read-bytes is hex,
+        # the output is hex on stdout which we decode into the file.
+        hex_output = self.vbox.run(
+            "mediumio", "--disk", str(disk_path),
+            "read", str(offset), str(length), "--hex", check=True)
+        if not self.vbox.dry_run:
+            # Strip whitespace/address prefixes from the xxd-style output
+            # and turn it back into bytes on disk.
+            raw_hex = "".join(
+                part for line in hex_output.splitlines()
+                for part in line.split() if all(c in "0123456789abcdefABCDEF" for c in part)
+            )
+            try:
+                data = bytes.fromhex(raw_hex)
+            except ValueError as exc:
+                raise LabError(f"Could not decode hex output from mediumio: {exc}") from None
+            out.write_bytes(data)
+        self._log("disk_peek", name=name, offset=offset, length=length,
+                  out=str(out), disk=str(disk_path))
+        return {
+            "name": name,
+            "disk": str(disk_path),
+            "offset": offset,
+            "length": length,
+            "out": str(out),
+        }
+
+    def throttle(self, name: str, down_kbps: int | None, up_kbps: int | None,
+                 group_name: str = "sandbox-throttle") -> dict:
+        """Cap a VM's network bandwidth via ``VBoxManage bandwidthctl``.
+        Useful for testing how malware behaves on a slow connection
+        (retry logic, timeouts, partial downloads) or for reproducing
+        issues that only show up on dial-up-speed links.
+
+        Creates a bandwidth group if one does not exist, sets its limit,
+        and attaches NIC 1 to that group. Separate down/up caps are not
+        supported by VirtualBox's bandwidth groups -- bandwidthctl caps
+        total throughput through the group -- so we take the smaller of
+        the two values and note it.
+
+        Values are in kilobits per second (kbps). Pass 0 or None to either
+        to skip; at least one must be set.
+        """
+        self.require_lab_vm(name)
+        if not down_kbps and not up_kbps:
+            raise LabError("Provide --down or --up (kbps); both cannot be zero.")
+        cap_kbps = min(v for v in (down_kbps, up_kbps) if v)
+        if cap_kbps < 1:
+            raise LabError(f"cap must be >= 1 kbps, got {cap_kbps}")
+        if cap_kbps > 10_000_000:  # 10 Gbps ceiling, sanity bound
+            raise LabError(f"cap {cap_kbps} kbps exceeds the 10 Gbps sanity cap")
+        # Try to add the group; if it exists VBoxManage will complain, then
+        # we fall back to set. We could list groups first, but two calls is
+        # cleaner than parsing the list output.
+        self.vbox.run("bandwidthctl", name, "add", group_name,
+                      "--type", "network", "--limit", f"{cap_kbps}k", check=False)
+        self.vbox.run("bandwidthctl", name, "set", group_name,
+                      "--limit", f"{cap_kbps}k")
+        # Attach NIC 1 to the group; bandwidthgroup1 is how modifyvm refers
+        # to the NIC-1 bandwidth binding.
+        self.vbox.run("modifyvm", name, "--nicbandwidthgroup1", group_name)
+        self._log("throttle", name=name, down_kbps=down_kbps,
+                  up_kbps=up_kbps, cap_kbps=cap_kbps, group=group_name)
+        return {
+            "name": name,
+            "group": group_name,
+            "cap_kbps": cap_kbps,
+            "note": ("VirtualBox bandwidth groups cap total bandwidth through "
+                     "the group, not per-direction -- applied the smaller of "
+                     "down/up."),
+        }
+
+    def throttle_clear(self, name: str,
+                       group_name: str = "sandbox-throttle") -> dict:
+        """Detach NIC 1 from its bandwidth group and remove the group,
+        restoring the VM's NIC to unthrottled."""
+        self.require_lab_vm(name)
+        # Order matters: detach the NIC from the group first, THEN remove
+        # the group (VBoxManage refuses to remove an in-use group).
+        self.vbox.run("modifyvm", name, "--nicbandwidthgroup1", "none", check=False)
+        self.vbox.run("bandwidthctl", name, "remove", group_name, check=False)
+        self._log("throttle_clear", name=name, group=group_name)
+        return {"name": name, "group": group_name, "cleared": True}
+
+    def guest_info(self, name: str) -> dict:
+        """Read everything VirtualBox Guest Additions has exposed about a
+        running VM's OS via ``VBoxManage guestproperty enumerate``. Gets
+        you the guest's IP address, OS/kernel version, Guest Additions
+        version and status, screen resolution, login session state and
+        more -- WITHOUT entering the guest or running anything in it.
+
+        This respects the isolation model: we do not exec inside the
+        guest, we just read properties the guest has published to the
+        host's shared property store. The guest can publish anything it
+        likes (malware could lie), so treat the values as guest-reported
+        claims rather than ground truth.
+
+        Returns ``{"name": name, "properties": {key: value}}`` with every
+        property the guest has published, parsed out of the
+        newline-separated ``Name: key, value: val, timestamp: t, flags: f``
+        format VBoxManage emits.
+        """
+        self.require_lab_vm(name)
+        output = self.vbox.run("guestproperty", "enumerate", name, check=False)
+        properties: dict[str, str] = {}
+        for line in output.splitlines():
+            if not line.startswith("Name: "):
+                continue
+            try:
+                # Format: "Name: <key>, value: <val>, timestamp: <ts>, flags: <f>"
+                _, rest = line.split("Name: ", 1)
+                key, rest = rest.split(", value: ", 1)
+                value, _ = rest.split(", timestamp: ", 1)
+                properties[key] = value
+            except ValueError:
+                # Malformed line (different VBox version formatting) -- skip
+                # it rather than crashing; we have what we have.
+                continue
+        self._log("guest_info", name=name, count=len(properties))
+        return {"name": name, "properties": properties}
+
+    def cpu_profile(self, name: str, profile: str) -> dict:
+        """Set the CPU model VirtualBox reports to the guest via
+        ``VBoxManage modifyvm --cpu-profile``. Useful for testing how
+        malware responds to different CPUID signatures -- some families
+        refuse to run (or change behavior) when they see a hypervisor-
+        flavored CPU name rather than a real retail SKU.
+
+        Common profiles: "host" (pass through the real host CPU),
+        "Intel Core i7-6700K", "Intel Xeon X5482 3.20GHz", "AMD FX-8150
+        Eight-Core", "AMD Ryzen 7 1800X Eight-Core". The VM must be
+        stopped (modifyvm refuses on a running VM).
+        """
+        self.require_lab_vm(name)
+        if not profile or any(c in profile for c in ("\n", "\r", "\x00")):
+            raise LabError(f"cpu profile name contains invalid characters: {profile!r}")
+        if not self.vbox.dry_run:
+            info = parse_machine_info(
+                self.vbox.run("showvminfo", name, "--machinereadable"))
+            state = info.get("VMState", "unknown")
+            if state != "poweroff":
+                raise LabError(
+                    f"{name} is {state!r}; stop it first. modifyvm --cpu-profile "
+                    "is a boot-time setting and cannot be changed on a running VM.")
+        self.vbox.run("modifyvm", name, "--cpu-profile", profile)
+        self._log("cpu_profile", name=name, profile=profile)
+        return {"name": name, "profile": profile}
+
+    def list_snapshots(self, name: str) -> dict:
+        """Structured snapshot enumeration via ``VBoxManage snapshot list
+        --machinereadable``. VBoxManage prints human-formatted snapshot
+        trees by default which are miserable to parse -- the
+        --machinereadable form gives us SnapshotName/UUID/Description/
+        CurrentSnapshotName lines we can pull apart cleanly.
+
+        Returns a list of ``{"name": ..., "uuid": ..., "description": ...,
+        "current": bool}`` dicts plus the raw output for callers that want
+        it.
+        """
+        self.require_lab_vm(name)
+        output = self.vbox.run("snapshot", name, "list", "--machinereadable", check=False)
+        if not output.strip():
+            return {"name": name, "snapshots": [], "current_uuid": None, "output": output}
+        snapshots: dict[int, dict] = {}
+        current_uuid: str | None = None
+        import re as _re
+        for line in output.splitlines():
+            # Lines: SnapshotName="x"  SnapshotUUID="..."
+            #        SnapshotName-1="y" SnapshotUUID-1="..."
+            #        CurrentSnapshotName="..." CurrentSnapshotUUID="..."
+            m = _re.match(r'^(SnapshotName|SnapshotUUID|SnapshotDescription)(?:-(\d+))?="(.*)"$', line)
+            if m:
+                key, idx_s, value = m.group(1), m.group(2), m.group(3)
+                idx = int(idx_s) if idx_s else 0
+                snap = snapshots.setdefault(idx, {"name": None, "uuid": None, "description": None})
+                if key == "SnapshotName":
+                    snap["name"] = value
+                elif key == "SnapshotUUID":
+                    snap["uuid"] = value
+                elif key == "SnapshotDescription":
+                    snap["description"] = value
+                continue
+            m = _re.match(r'^CurrentSnapshotUUID="(.*)"$', line)
+            if m:
+                current_uuid = m.group(1)
+        ordered = [snapshots[i] for i in sorted(snapshots)]
+        for snap in ordered:
+            snap["current"] = (snap.get("uuid") == current_uuid)
+        self._log("list_snapshots", name=name, count=len(ordered))
+        return {
+            "name": name,
+            "snapshots": ordered,
+            "current_uuid": current_uuid,
+            "output": output,
+        }
+
+    def host_info(self) -> dict:
+        """Collect host-side diagnostic information in one pass:
+        ``VBoxManage list hostinfo, hostonlyifs, bridgedifs, dhcpservers,
+        natnets, intnets``. Useful for the doctor output and for
+        troubleshooting "why can my VM see the internet when it should be
+        on an isolated intnet" style problems (answer: usually a stale
+        DHCP server bound to the intnet name).
+        """
+        sections: dict[str, str] = {}
+        for item in ("hostinfo", "hostonlyifs", "bridgedifs",
+                     "dhcpservers", "natnets", "intnets"):
+            try:
+                sections[item] = self.vbox.run("list", item, check=False)
+            except LabError:
+                sections[item] = ""
+        self._log("host_info", sections=list(sections))
+        return {"sections": sections}
 
     def inetsim_control(self, action: str, host: str | None, user: str | None,
                          key: str | None, dry_run: bool) -> dict:
@@ -4884,6 +5151,67 @@ def build_parser() -> argparse.ArgumentParser:
                               help="query: comma-separated VirtualBox metric names; "
                                    "defaults to CPU load, guest RAM used, disk usage, net rate")
 
+    diskpeek_cmd = sub.add_parser(
+        "disk-peek", parents=[common],
+        help="read bytes straight from a VM's virtual disk (VBoxManage mediumio --read-bytes); no boot needed",
+    )
+    diskpeek_cmd.add_argument("name")
+    diskpeek_cmd.add_argument("--offset", type=lambda s: int(s, 0), required=True,
+                               help="byte offset into the disk (decimal or 0x hex)")
+    diskpeek_cmd.add_argument("--length", type=lambda s: int(s, 0), required=True,
+                               help="number of bytes to read (max 16 MiB)")
+    diskpeek_cmd.add_argument("--out", type=Path, default=None,
+                               help="output file; defaults to runs/diskpeek/<name>-<off>-<len>.<ts>.bin")
+    diskpeek_cmd.add_argument("--disk", type=Path, default=None,
+                               help="explicit disk path; default is VM's primary disk (SATA-0-0)")
+
+    throttle_cmd = sub.add_parser(
+        "throttle", parents=[common],
+        help="cap a VM's NIC bandwidth (VBoxManage bandwidthctl); for testing behavior on slow networks",
+    )
+    throttle_cmd.add_argument("name")
+    throttle_cmd.add_argument("--down", type=int, default=0,
+                               help="download cap in kbps (0 = no cap from this direction)")
+    throttle_cmd.add_argument("--up", type=int, default=0,
+                               help="upload cap in kbps (0 = no cap from this direction)")
+
+    throttle_clear_cmd = sub.add_parser(
+        "throttle-clear", parents=[common],
+        help="remove the throttle bandwidth group from a VM",
+    )
+    throttle_clear_cmd.add_argument("name")
+
+    guest_info_cmd = sub.add_parser(
+        "guest-info", parents=[common],
+        help="read guest-published properties (IP, OS, Additions) without entering the guest",
+    )
+    guest_info_cmd.add_argument("name")
+    guest_info_cmd.add_argument("--json", action="store_true",
+                                 help="emit JSON instead of key=value lines")
+
+    cpu_profile_cmd = sub.add_parser(
+        "cpu-profile", parents=[common],
+        help="set the VM's reported CPU model (modifyvm --cpu-profile); VM must be stopped",
+    )
+    cpu_profile_cmd.add_argument("name")
+    cpu_profile_cmd.add_argument("profile",
+                                  help="CPU profile name; 'host' passes through, "
+                                       "or e.g. 'Intel Core i7-6700K', 'AMD Ryzen 7 1800X Eight-Core'. "
+                                       "`VBoxManage list cpu-profiles` enumerates what VirtualBox knows.")
+
+    list_snap_cmd = sub.add_parser(
+        "list-snapshots", parents=[common],
+        help="structured snapshot list for a VM (JSON)",
+    )
+    list_snap_cmd.add_argument("name")
+    list_snap_cmd.add_argument("--json", action="store_true",
+                                help="emit JSON (the default is a compact table)")
+
+    sub.add_parser(
+        "host-info", parents=[common],
+        help="host-side networking + cpu diagnostic dump (VBoxManage list hostinfo/hostonlyifs/dhcpservers/...)",
+    )
+
     sub.add_parser(
         "panic", parents=[common],
         help="break-glass kill switch: force-poweroff every lab VM that's running/paused/stuck, no confirmation",
@@ -5569,6 +5897,54 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"(no samples yet for {result['name']}; call "
                           "`lab.py metrics setup <name>` first and wait one period)")
+        elif args.command == "disk-peek":
+            result = lab.disk_peek(args.name, args.offset, args.length,
+                                   out=args.out, disk_path=args.disk)
+            print(f"Read {result['length']} bytes from {result['disk']} "
+                  f"@ offset {result['offset']:#x} -> {result['out']}")
+        elif args.command == "throttle":
+            result = lab.throttle(args.name,
+                                  down_kbps=args.down or None,
+                                  up_kbps=args.up or None)
+            print(f"Throttle applied to {result['name']}: "
+                  f"{result['cap_kbps']} kbps ({result['group']})")
+            print(result["note"])
+        elif args.command == "throttle-clear":
+            result = lab.throttle_clear(args.name)
+            print(f"Throttle cleared from {result['name']} (group {result['group']} removed)")
+        elif args.command == "guest-info":
+            result = lab.guest_info(args.name)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                props = result["properties"]
+                if not props:
+                    print(f"(no guest properties reported for {result['name']}; "
+                          "guest may not be running or Guest Additions are not installed)")
+                else:
+                    for k in sorted(props):
+                        print(f"{k}={props[k]}")
+        elif args.command == "cpu-profile":
+            result = lab.cpu_profile(args.name, args.profile)
+            print(f"{result['name']} CPU profile set to: {result['profile']}")
+        elif args.command == "list-snapshots":
+            result = lab.list_snapshots(args.name)
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                if not result["snapshots"]:
+                    print(f"(no snapshots on {result['name']})")
+                else:
+                    for snap in result["snapshots"]:
+                        mark = "* " if snap.get("current") else "  "
+                        print(f"{mark}{snap.get('name', '?')}  "
+                              f"{snap.get('uuid', '')}")
+        elif args.command == "host-info":
+            result = lab.host_info()
+            for section, text in result["sections"].items():
+                print(f"--- {section} ---")
+                print(text.rstrip())
+                print()
         elif args.command == "panic":
             results = lab.panic()
             if not results:

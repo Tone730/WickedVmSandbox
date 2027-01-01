@@ -37,7 +37,9 @@ _sandbox_lab_complete() {
         cape-status cape-report cape-list cape-summary triage check \
         pcap-summary run layers tripwire tools guide pc history memscan \
         sinkhole panel tune audit setup mcp-server status menu dashboard \
-        build-base record-start record-stop export metrics"
+        build-base record-start record-stop export metrics \
+        disk-peek throttle throttle-clear guest-info cpu-profile \
+        list-snapshots host-info"
 
     local global_flags="--config --dry-run --no-color --version --help"
 
