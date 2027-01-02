@@ -56,14 +56,18 @@ class HtmlReportTests(unittest.TestCase):
         # SHA-256 of empty is e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
         self.assertIn("e3b0c442", html)
 
-    def test_escapes_html_in_filename(self):
-        # Write a file with angle brackets in its name
-        fd, path = tempfile.mkstemp(suffix="<script>.bin")
-        os.close(fd)
-        self._paths.append(path)
+    def test_escapes_html_in_path(self):
+        # Pass a (nonexistent) path with angle brackets to the renderer.
+        # We don't create the file -- Windows forbids < and > in filenames,
+        # so this would fail on the Windows CI runners. The renderer handles
+        # missing files fine (test_missing_file_still_renders covers that),
+        # and we're testing HTML escaping here, not file I/O.
+        path = "/tmp/nonexistent-<script>alert(1)</script>.bin"
         html = html_report.render_report(path)
-        self.assertNotIn("<script>.bin", html)  # should be escaped
-        self.assertIn("&lt;script&gt;", html)
+        # The literal <script> must NOT appear in the output
+        self.assertNotIn("<script>alert(1)</script>", html)
+        # The escaped form must
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
 
     def test_renders_iocs_section(self):
         path = self._file(b"x")

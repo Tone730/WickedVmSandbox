@@ -3590,12 +3590,15 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.limit, 20)
 
     def test_yara_scan_parses(self):
+        from pathlib import Path
         args = self.parser.parse_args([
             "yara-scan", "/tmp/sample.bin",
             "--rules", "/tmp/rules.yar", "--json",
         ])
         self.assertEqual(args.command, "yara-scan")
-        self.assertEqual(str(args.rules), "/tmp/rules.yar")
+        # Use str(Path(...)) on both sides for OS-native path comparison
+        # (Windows runners turn "/tmp/rules.yar" into "\tmp\rules.yar").
+        self.assertEqual(str(args.rules), str(Path("/tmp/rules.yar")))
         self.assertTrue(args.json)
 
     def test_report_parses_with_defaults(self):
@@ -3605,14 +3608,17 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertFalse(args.no_iocs)
 
     def test_report_parses_with_yara_rules(self):
+        from pathlib import Path
         args = self.parser.parse_args([
             "analysis-report", "/tmp/sample.bin",
             "-o", "/tmp/out.html",
             "--yara-rules", "/tmp/rules.yar",
             "--no-strings",
         ])
-        self.assertEqual(str(args.output), "/tmp/out.html")
-        self.assertEqual(str(args.yara_rules), "/tmp/rules.yar")
+        # str(Path(...)) on both sides so the comparison works on Windows
+        # (where Path turns "/tmp/out.html" into "\tmp\out.html").
+        self.assertEqual(str(args.output), str(Path("/tmp/out.html")))
+        self.assertEqual(str(args.yara_rules), str(Path("/tmp/rules.yar")))
         self.assertTrue(args.no_strings)
         self.assertFalse(args.no_iocs)
 
