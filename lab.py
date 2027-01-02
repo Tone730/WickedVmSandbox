@@ -43,6 +43,9 @@ import notify
 import profiles as _profiles
 import re_tools as _re_tools
 import share_upload as _share
+import iocs as _iocs
+import yara_lite as _yara
+import html_report as _html_report
 import updater as _updater
 import pcap_summary
 import protection
@@ -98,7 +101,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -7923,6 +7926,44 @@ def build_parser() -> argparse.ArgumentParser:
     guest_install_cmd.add_argument("--timeout-ms", type=int, default=600000,
                                      help="install timeout in ms (default 600000 = 10min)")
 
+    iocs_cmd = sub.add_parser(
+        "iocs", parents=[common],
+        help="extract indicators of compromise from a file (IPs, domains, URLs, "
+             "emails, crypto addrs, registry keys, mutexes)",
+    )
+    iocs_cmd.add_argument("file", type=Path)
+    iocs_cmd.add_argument("--json", action="store_true")
+    iocs_cmd.add_argument("--limit", type=int, default=50,
+                           help="max items shown per section (default 50)")
+
+    yara_cmd = sub.add_parser(
+        "yara-scan", parents=[common],
+        help="scan a file against a YARA-rule file (pure-Python subset evaluator)",
+    )
+    yara_cmd.add_argument("file", type=Path, help="file to scan")
+    yara_cmd.add_argument("--rules", type=Path, required=True,
+                           help="path to a .yar/.yara rules file")
+    yara_cmd.add_argument("--json", action="store_true")
+
+    report_cmd = sub.add_parser(
+        "analysis-report", parents=[common],
+        help="generate a single-file HTML analysis report combining triage, IOCs, "
+             "strings, entropy, and YARA scan for a file",
+    )
+    report_cmd.add_argument("file", type=Path, help="file to analyze")
+    report_cmd.add_argument("--output", "-o", type=Path, default=None,
+                             help="output HTML path (default: <file>.report.html)")
+    report_cmd.add_argument("--yara-rules", type=Path, default=None,
+                             help="optional YARA rules file to scan against")
+    report_cmd.add_argument("--no-iocs", action="store_true",
+                             help="skip IOC extraction")
+    report_cmd.add_argument("--no-strings", action="store_true",
+                             help="skip strings extraction")
+    report_cmd.add_argument("--no-entropy", action="store_true",
+                             help="skip entropy map")
+    report_cmd.add_argument("--title", default=None,
+                             help="report title (default: \"Analysis: <filename>\")")
+
     guest_exec_cmd = sub.add_parser(
         "guest-exec", parents=[common],
         help="run a program INSIDE a VM via VBoxManage guestcontrol (requires Guest Additions)",
@@ -8174,6 +8215,85 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  direct link:   {result['direct_link']}")
                 print("\nShare the download page URL with the recipient.")
                 print("Verify the sha256 matches on their end to confirm integrity.")
+            return 0
+        if args.command == "iocs":
+            report = _iocs.extract_iocs(str(args.file))
+            if args.json:
+                print(json.dumps(report, indent=2, default=str))
+            else:
+                if report.get("error"):
+                    print(f"ERROR: {report['error']}", file=sys.stderr)
+                    return 1
+                print(_iocs.ioc_report(report, limit_per_section=args.limit))
+            return 0
+        if args.command == "yara-scan":
+            try:
+                rules = _yara.load_rules_from_file(str(args.rules))
+            except (OSError, ValueError) as e:
+                print(f"ERROR: failed to load YARA rules: {e}", file=sys.stderr)
+                return 1
+            results = _yara.scan_file(str(args.file), rules)
+            if args.json:
+                print(json.dumps(results, indent=2, default=str))
+            else:
+                print(_yara.render_scan_results(str(args.file), results))
+            return 0
+        if args.command == "analysis-report":
+            out_path = args.output
+            if out_path is None:
+                out_path = args.file.parent / (args.file.name + ".report.html")
+            # Collect each section; each is optional and per-flag-gated.
+            ioc_data = None
+            if not args.no_iocs:
+                try:
+                    ioc_data = _iocs.extract_iocs(str(args.file))
+                except Exception as e:
+                    print(f"warning: IOC extraction failed: {e}", file=sys.stderr)
+            strings_data = None
+            if not args.no_strings:
+                try:
+                    res = _re_tools.extract_strings(
+                        str(args.file), min_length=6, encoding="both", max_results=500)
+                    if res.get("ok"):
+                        strings_data = res["strings"]
+                except Exception as e:
+                    print(f"warning: strings extraction failed: {e}", file=sys.stderr)
+            entropy_data = None
+            if not args.no_entropy:
+                try:
+                    res = _re_tools.entropy_map(
+                        str(args.file), block_size=4096, max_blocks=256)
+                    if res.get("ok"):
+                        # Normalize to what html_report expects
+                        entropy_data = {
+                            "block_size": res["block_size"],
+                            "blocks": res["blocks"],
+                            "high_ranges": [
+                                {"offset": r["start"], "length": r["bytes"]}
+                                for r in res.get("high_ranges", [])
+                            ],
+                        }
+                except Exception as e:
+                    print(f"warning: entropy map failed: {e}", file=sys.stderr)
+            yara_results = None
+            if args.yara_rules:
+                try:
+                    rules = _yara.load_rules_from_file(str(args.yara_rules))
+                    yara_results = _yara.scan_file(str(args.file), rules)
+                except (OSError, ValueError) as e:
+                    print(f"warning: YARA scan failed: {e}", file=sys.stderr)
+            html_text = _html_report.render_report(
+                str(args.file),
+                ioc_data=ioc_data,
+                strings_data=strings_data,
+                entropy_data=entropy_data,
+                yara_results=yara_results,
+                title=args.title,
+            )
+            _html_report.save_report(str(out_path), html_text)
+            print(f"Report written: {out_path}")
+            print(f"  open with: xdg-open {out_path} (Linux) / "
+                  f"start {out_path} (Windows)")
             return 0
         config = LabConfig.load(config_path, explicit=explicit_config)
         if args.command == "quarantine":

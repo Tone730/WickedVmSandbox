@@ -3583,6 +3583,39 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertEqual(args.manager, "winget")
         self.assertEqual(args.package, "firefox")
 
+    def test_iocs_parses(self):
+        args = self.parser.parse_args(["iocs", "/tmp/sample.bin", "--json", "--limit", "20"])
+        self.assertEqual(args.command, "iocs")
+        self.assertTrue(args.json)
+        self.assertEqual(args.limit, 20)
+
+    def test_yara_scan_parses(self):
+        args = self.parser.parse_args([
+            "yara-scan", "/tmp/sample.bin",
+            "--rules", "/tmp/rules.yar", "--json",
+        ])
+        self.assertEqual(args.command, "yara-scan")
+        self.assertEqual(str(args.rules), "/tmp/rules.yar")
+        self.assertTrue(args.json)
+
+    def test_report_parses_with_defaults(self):
+        args = self.parser.parse_args(["analysis-report", "/tmp/sample.bin"])
+        self.assertEqual(args.command, "analysis-report")
+        self.assertIsNone(args.output)
+        self.assertFalse(args.no_iocs)
+
+    def test_report_parses_with_yara_rules(self):
+        args = self.parser.parse_args([
+            "analysis-report", "/tmp/sample.bin",
+            "-o", "/tmp/out.html",
+            "--yara-rules", "/tmp/rules.yar",
+            "--no-strings",
+        ])
+        self.assertEqual(str(args.output), "/tmp/out.html")
+        self.assertEqual(str(args.yara_rules), "/tmp/rules.yar")
+        self.assertTrue(args.no_strings)
+        self.assertFalse(args.no_iocs)
+
 
 class RequireLabOrBaseVmTests(unittest.TestCase):
     """The relaxed safety check that lets config-only commands
