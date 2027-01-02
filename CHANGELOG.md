@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.20.0 — 2027-01-01
+
+**Fuzzy-hash sample correlation + pure-Python PE parser.**
+
+More analysis capability, no C deps.
+
+**Fuzzy-hash (ssdeep-style, pure Python):**
+
+- `lab.py fuzzy-hash <file> [--compare <file2>] [--json]` — compute
+  a context-triggered piecewise hash (ctph) and optionally compare
+  two files. Near-duplicate variants of the same sample score high
+  (e.g. 70-100); unrelated files score low.
+  Uses a small rolling-hash window + FNV-1a for piece hashing, with
+  the standard ssdeep base64 alphabet and double-block-size pairing
+  so near-miss file sizes still correlate.
+
+- `lab.py cluster-samples <directory> [--min-score N] [--recursive]` —
+  walks a directory and greedily groups files by fuzzy-hash
+  similarity. A campaign with 20 near-duplicate samples collapses
+  into one cluster; the one outlier is its own cluster. Useful for
+  picking a representative sample from an evidence bucket.
+
+  New module `fuzzy_hash.py`. Cap 256 MiB per file.
+
+**Pure-Python PE / DLL parser:**
+
+- `lab.py pe-info <file> [--json]` — parse a Windows PE (both PE32
+  and PE32+/64-bit) and show:
+  - machine type (x86, x64, ARM64...)
+  - timestamp (from the COFF header)
+  - subsystem (GUI / console / EFI / native...)
+  - image base + entry point
+  - sections (name, VA, raw size, raw offset)
+  - imports (DLL name + each imported function, ordinals or names)
+  - exports (name, ordinal)
+  - **imphash** (same formula as pefile: MD5 of sorted
+    `dll.functionname`) for imphash-based family clustering
+  - **suspicious-API count** — flags APIs commonly used for injection
+    (`WriteProcessMemory`, `CreateRemoteThread`), persistence
+    (`CreateService`, registry Run keys), anti-analysis
+    (`IsDebuggerPresent`), and so on
+
+  New module `pe_parser.py`. RVAs resolved via the section table.
+  Never executes the file; malformed PEs return `ok: False` with a
+  reason.
+
+**Tests:** +30 new (13 fuzzy + 12 PE + 5 argparse). **Total 1237
+passing** (up from 1207).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand count
+117 → 120. Version 1.19.0 → 1.20.0.
+
 ## 1.19.0 — 2027-01-01
 
 **IOC extraction + YARA-lite + HTML analysis reports.**

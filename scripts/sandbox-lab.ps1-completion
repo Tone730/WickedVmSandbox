@@ -36,7 +36,8 @@ $script:SandboxLabCommands = @(
     'shell', 'guest-exec', 'guest-copy-to', 'guest-copy-from', 'bulk-run',
     'preflight', 'vm-reset',
     'strings', 'hexdump', 'entropy-map', 'share', 'guest-install',
-    'iocs', 'yara-scan', 'analysis-report'
+    'iocs', 'yara-scan', 'analysis-report',
+    'fuzzy-hash', 'cluster-samples', 'pe-info'
 )
 
 $script:SandboxLabGlobalFlags = @(
