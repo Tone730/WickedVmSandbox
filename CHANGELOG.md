@@ -1,5 +1,78 @@
 # Changelog
 
+## 1.19.0 — 2027-01-01
+
+**IOC extraction + YARA-lite + HTML analysis reports.**
+
+Three more pure-Python RE/analysis tools, continuing the
+"add reverse engineering tools" request. All no-deps, never
+execute what they analyze.
+
+**IOC (indicator of compromise) extractor:**
+
+- `lab.py iocs <file> [--json] [--limit N]` — pull network and
+  host indicators out of a binary. Walks both raw bytes AND
+  real UTF-16LE strings (detected by interleaved 0x00 bytes,
+  not blindly) and surfaces:
+  - IPv4 addresses, classified as public/private/loopback/
+    link-local/multicast/reserved
+  - Domain names (TLD-validated against a common set, so
+    `foo.notatld` doesn't survive)
+  - URLs (http, https, ftp, file, ws, wss)
+  - Email addresses
+  - Bitcoin (legacy P2PKH/P2SH + bech32), Ethereum, Monero
+  - Windows registry keys (HKLM/HKCU/HKCR/...)
+  - Windows file paths (C:\..., %APPDATA%\..., by extension)
+  - Mutex / event names (Global\... , Local\...)
+
+  New module `iocs.py`. Cap 64 MiB, never raises.
+
+**YARA-lite (pure-Python YARA-subset evaluator):**
+
+- `lab.py yara-scan <file> --rules <file.yar> [--json]` — scan
+  a binary against a YARA-format rules file. Supports:
+  - `rule Name : tag1 tag2 { ... }` with tags
+  - `meta:` section
+  - `strings:` with text (`"..."` + `nocase`), hex patterns
+    (`{ 48 65 ?? 6C 6F }` with `??` wildcard), regexes
+    (`/pat/i`)
+  - `condition:` with `$ident`, `and`, `or`, `not`, parens,
+    `any of them`, `all of them`, `N of ($s*)`, wildcards
+
+  Enough for the 80% of rules that are just "match these
+  strings with this logic". Real YARA-python has no uplift
+  here; this gives analysts a rules-based triage step
+  without the install.
+
+  New module `yara_lite.py`. Never raises from `scan_file`;
+  parse errors are reported via `load_rules` raising
+  ValueError with the reason.
+
+**Single-file HTML analysis report:**
+
+- `lab.py analysis-report <file> [-o <out.html>]
+  [--yara-rules <file>] [--no-iocs] [--no-strings]
+  [--no-entropy]` — combines IOC extraction, strings,
+  entropy map, YARA scan, file metadata (size, SHA-256,
+  kind detection from magic bytes) into ONE self-contained
+  HTML page with inline CSS. Opens in any browser, emails
+  cleanly, shares via `lab.py share` if you're confident
+  it's clean.
+
+  Dark-theme UI, verdict badges, entropy bars, escapes HTML
+  in every user-controlled string (filename included).
+
+  New module `html_report.py`.
+
+**Tests:** +49 new this round (18 IOC + 18 YARA + 13 HTML
+report + 4 argparse). **Total 1207 passing** (up from 1148).
+
+Shell completions (bash/zsh/PowerShell) updated. Subcommand
+count 114 → 117. Version 1.18.0 → 1.19.0.
+
+Name collision note: `report` was already taken by the VM
+info command, so the new CLI subcommand is `analysis-report`.
+
 ## 1.18.0 — 2027-01-01
 
 **Built-in RE/analysis tools + safe-sharing + guest package installs.**
