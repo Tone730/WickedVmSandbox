@@ -46,6 +46,8 @@ import share_upload as _share
 import iocs as _iocs
 import yara_lite as _yara
 import html_report as _html_report
+import fuzzy_hash as _fuzzy
+import pe_parser as _pe_parser
 import updater as _updater
 import pcap_summary
 import protection
@@ -101,7 +103,7 @@ def _resolve_bundle_root() -> Path:
 
 ROOT = _resolve_root()
 BUNDLE_ROOT = _resolve_bundle_root()
-__version__ = "1.19.0"
+__version__ = "1.20.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 VM_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -7945,6 +7947,37 @@ def build_parser() -> argparse.ArgumentParser:
                            help="path to a .yar/.yara rules file")
     yara_cmd.add_argument("--json", action="store_true")
 
+    fuzzy_cmd = sub.add_parser(
+        "fuzzy-hash", parents=[common],
+        help="compute a ctph fuzzy hash for a file (like ssdeep, for "
+             "correlating near-duplicate samples)",
+    )
+    fuzzy_cmd.add_argument("file", type=Path)
+    fuzzy_cmd.add_argument("--compare", type=Path, default=None,
+                            help="second file to compare against (prints similarity 0-100)")
+    fuzzy_cmd.add_argument("--json", action="store_true")
+
+    cluster_cmd = sub.add_parser(
+        "cluster-samples", parents=[common],
+        help="cluster a directory of samples by fuzzy-hash similarity "
+             "(groups near-duplicate variants of the same family)",
+    )
+    cluster_cmd.add_argument("directory", type=Path,
+                               help="directory of files to cluster (non-recursive by default)")
+    cluster_cmd.add_argument("--min-score", type=int, default=70,
+                               help="minimum similarity to group (0-100, default 70)")
+    cluster_cmd.add_argument("--recursive", "-r", action="store_true",
+                               help="also scan subdirectories")
+    cluster_cmd.add_argument("--json", action="store_true")
+
+    pe_info_cmd = sub.add_parser(
+        "pe-info", parents=[common],
+        help="parse a Windows PE/DLL file: header, sections, imports, "
+             "exports, imphash, suspicious-API flags (pure Python)",
+    )
+    pe_info_cmd.add_argument("file", type=Path)
+    pe_info_cmd.add_argument("--json", action="store_true")
+
     report_cmd = sub.add_parser(
         "analysis-report", parents=[common],
         help="generate a single-file HTML analysis report combining triage, IOCs, "
@@ -8237,6 +8270,65 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(results, indent=2, default=str))
             else:
                 print(_yara.render_scan_results(str(args.file), results))
+            return 0
+        if args.command == "fuzzy-hash":
+            h = _fuzzy.hash_file(str(args.file))
+            if h is None:
+                print(f"ERROR: cannot read {args.file}", file=sys.stderr)
+                return 1
+            if args.compare:
+                h2 = _fuzzy.hash_file(str(args.compare))
+                if h2 is None:
+                    print(f"ERROR: cannot read {args.compare}", file=sys.stderr)
+                    return 1
+                score = _fuzzy.compare_hashes(h, h2)
+                if args.json:
+                    print(json.dumps({
+                        "file_a": str(args.file), "hash_a": h,
+                        "file_b": str(args.compare), "hash_b": h2,
+                        "similarity": score,
+                    }, indent=2))
+                else:
+                    print(f"{args.file}:        {h}")
+                    print(f"{args.compare}:   {h2}")
+                    print(f"similarity: {score}/100")
+            else:
+                if args.json:
+                    print(json.dumps({"file": str(args.file), "hash": h}, indent=2))
+                else:
+                    print(h)
+            return 0
+        if args.command == "cluster-samples":
+            if not args.directory.is_dir():
+                print(f"ERROR: not a directory: {args.directory}", file=sys.stderr)
+                return 1
+            # Collect files
+            if args.recursive:
+                paths = [str(p) for p in args.directory.rglob("*") if p.is_file()]
+            else:
+                paths = [str(p) for p in args.directory.iterdir() if p.is_file()]
+            if not paths:
+                print("no files to cluster", file=sys.stderr)
+                return 0
+            clusters = _fuzzy.cluster_files(paths, min_score=args.min_score)
+            if args.json:
+                print(json.dumps({"clusters": clusters}, indent=2))
+            else:
+                print(f"Clustered {len(paths)} file(s) into {len(clusters)} group(s) "
+                      f"(min similarity: {args.min_score})")
+                for i, group in enumerate(clusters, 1):
+                    print(f"\nCluster {i} ({len(group)} file(s)):")
+                    for p in group:
+                        print(f"  {p}")
+            return 0
+        if args.command == "pe-info":
+            report = _pe_parser.parse_pe(str(args.file))
+            if args.json:
+                print(json.dumps(report, indent=2, default=str))
+            else:
+                print(_pe_parser.render_pe_report(report))
+                if not report.get("ok"):
+                    return 1
             return 0
         if args.command == "analysis-report":
             out_path = args.output

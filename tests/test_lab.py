@@ -3622,6 +3622,32 @@ class NewSubcommandArgparseTests(unittest.TestCase):
         self.assertTrue(args.no_strings)
         self.assertFalse(args.no_iocs)
 
+    def test_fuzzy_hash_parses_single(self):
+        args = self.parser.parse_args(["fuzzy-hash", "/tmp/a.bin"])
+        self.assertEqual(args.command, "fuzzy-hash")
+        self.assertIsNone(args.compare)
+
+    def test_fuzzy_hash_parses_with_compare(self):
+        args = self.parser.parse_args([
+            "fuzzy-hash", "/tmp/a.bin", "--compare", "/tmp/b.bin", "--json",
+        ])
+        self.assertIsNotNone(args.compare)
+        self.assertTrue(args.json)
+
+    def test_cluster_samples_parses(self):
+        args = self.parser.parse_args([
+            "cluster-samples", "/tmp/sample_dir",
+            "--min-score", "80", "--recursive",
+        ])
+        self.assertEqual(args.command, "cluster-samples")
+        self.assertEqual(args.min_score, 80)
+        self.assertTrue(args.recursive)
+
+    def test_pe_info_parses(self):
+        args = self.parser.parse_args(["pe-info", "/tmp/malware.exe", "--json"])
+        self.assertEqual(args.command, "pe-info")
+        self.assertTrue(args.json)
+
 
 class RequireLabOrBaseVmTests(unittest.TestCase):
     """The relaxed safety check that lets config-only commands

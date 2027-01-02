@@ -49,7 +49,8 @@ _sandbox_lab_complete() {
         audit-stats screenshot-diff \
         shell guest-exec guest-copy-to guest-copy-from bulk-run \
         preflight vm-reset \
-        strings hexdump entropy-map share guest-install iocs yara-scan analysis-report"
+        strings hexdump entropy-map share guest-install iocs yara-scan analysis-report
+        fuzzy-hash cluster-samples pe-info"
 
     local global_flags="--config --dry-run --no-color --version --help"
 
